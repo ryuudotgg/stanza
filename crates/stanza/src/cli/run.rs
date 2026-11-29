@@ -17,7 +17,8 @@ use crate::files::{
     locate_changed, non_utf8_arguments, non_utf8_reason, stdin_target, unique,
 };
 use crate::format::{
-    Formatted, Input, Run, format_file, format_inputs, hard_linked, merge_outcomes, read_text,
+    Formatted, Input, Outcome, Run, format_file, format_inputs, hard_linked, merge_outcomes,
+    read_text,
 };
 use crate::os::reason;
 use crate::paths::quoted;
@@ -55,23 +56,28 @@ pub(crate) fn run_stdin(input: &str, args: &Arguments, io: &mut Io) -> i32 {
     };
 
     let echo = (args.mode == Mode::Fix).then(|| source.clone());
-    let inputs = path.map(|path| Input {
-        output: printed_path(&path, io.cwd.as_deref().ok()),
-        path,
-        text: decode(source),
-        lines: None,
-    });
-
     let run = Run {
         mode: args.mode,
         braces: args.braces,
         write: false,
     };
 
-    let (formatted, _) = format_files(Sources::Held(inputs.into_iter().collect()), &run, io);
+    let mut outcome = path.map(|path| {
+        let input = Input {
+            output: printed_path(&path, io.cwd.as_deref().ok()),
+            path,
+            text: decode(source),
+            lines: None,
+        };
+
+        format_file(input, &run)
+    });
+
+    let kept = outcome.as_mut().and_then(|outcome| outcome.kept.take());
+    let formatted = merge_outcomes(outcome.into_iter().collect());
     let stream = match echo {
         Some(echo) => {
-            io.out(formatted.kept.as_ref().map_or(&echo[..], String::as_bytes));
+            io.out(kept.as_ref().map_or(&echo[..], String::as_bytes));
             Stream::Stderr
         }
         None => Stream::Stdout,
@@ -98,7 +104,8 @@ fn stdin_failure(input: &str, echo: &[u8], message: String, args: &Arguments, io
     }
 
     if args.mode == Mode::Fix && args.json {
-        let failure = Formatted::failure(input.to_owned(), Rule::Error, message, Unread::default());
+        let failure = Outcome::failure(input.to_owned(), Rule::Error, message, Unread::default());
+        let failure = merge_outcomes(vec![failure]);
         io.findings(Stream::Stderr, &failure.findings, Report::Json);
     } else {
         io.error(Program::Stanza, message);
@@ -280,31 +287,27 @@ fn format_selected(
         write: true,
     };
 
-    let sources = Sources::OnDisk {
+    let sources = Sources {
         files: &collected.files,
         changed_lines: &collected.changed_lines,
         printed: &|path: &str| printed_path(path, cwd.as_deref()),
     };
 
     let (formatted, pool_warning) = format_files(sources, &run, io);
-
-    let finished = Finished {
-        formatted,
-        selection_errors: collected.errors,
+    finish_files(
+        args,
+        io,
+        &formatted,
+        &collected.errors,
         pool_warning,
         generated,
-    };
-
-    finish_files(args, io, finished)
+    )
 }
 
-pub(crate) enum Sources<'a> {
-    OnDisk {
-        files: &'a [String],
-        changed_lines: &'a HashMap<String, Changed>,
-        printed: &'a (dyn Fn(&str) -> String + Sync),
-    },
-    Held(Vec<Input>),
+pub(crate) struct Sources<'a> {
+    pub(crate) files: &'a [String],
+    pub(crate) changed_lines: &'a HashMap<String, Changed>,
+    pub(crate) printed: &'a (dyn Fn(&str) -> String + Sync),
 }
 
 pub(crate) fn format_files(
@@ -312,14 +315,11 @@ pub(crate) fn format_files(
     run: &Run,
     io: &Io,
 ) -> (Formatted, Option<String>) {
-    let (files, changed_lines, printed) = match sources {
-        Sources::Held(inputs) => return (format_inputs(inputs.into_iter(), run), None),
-        Sources::OnDisk {
-            files,
-            changed_lines,
-            printed,
-        } => (files, changed_lines, printed),
-    };
+    let Sources {
+        files,
+        changed_lines,
+        printed,
+    } = sources;
 
     let file_input = |path: &String| Input {
         path: path.clone(),
@@ -344,21 +344,14 @@ pub(crate) fn format_files(
     (merge_outcomes(pooled.outcomes), pooled.unstarted)
 }
 
-pub(crate) struct Finished {
-    pub(crate) formatted: Formatted,
-    pub(crate) selection_errors: Vec<String>,
-    pub(crate) pool_warning: Option<String>,
-    pub(crate) generated: Option<Box<dyn FnOnce() -> Vec<String>>>,
-}
-
-pub(crate) fn finish_files(args: &Arguments, io: &mut Io, finished: Finished) -> i32 {
-    let Finished {
-        formatted,
-        selection_errors,
-        pool_warning,
-        generated,
-    } = finished;
-
+pub(crate) fn finish_files(
+    args: &Arguments,
+    io: &mut Io,
+    formatted: &Formatted,
+    selection_errors: &[String],
+    pool_warning: Option<String>,
+    generated: Option<Box<dyn FnOnce() -> Vec<String>>>,
+) -> i32 {
     if let Some(warning) = pool_warning {
         io.notice(Program::Stanza, warning);
     }
@@ -376,14 +369,14 @@ pub(crate) fn finish_files(args: &Arguments, io: &mut Io, finished: Finished) ->
     );
     warn_crashed(io, Program::Stanza, &formatted.crashed);
 
-    for error in &selection_errors {
+    for error in selection_errors {
         io.error(Program::Stanza, error);
     }
 
     let cwd = io.cwd.clone().ok();
     warn_unread(io, Program::Stanza, cwd.as_deref(), &formatted.unread);
-    summarize(args, io, &formatted, &selection_errors);
-    status(&selection_errors, &formatted)
+    summarize(args, io, formatted, selection_errors);
+    status(selection_errors, formatted)
 }
 
 fn summarize(args: &Arguments, io: &mut Io, formatted: &Formatted, errors: &[String]) {
@@ -431,7 +424,7 @@ pub(crate) fn run_staged(hunks: bool, args: &Arguments, io: &mut Io) -> i32 {
         write: false,
     };
 
-    let (formatted, _) = format_files(Sources::Held(inputs.collect()), &run, io);
+    let formatted = format_inputs(inputs, &run);
     io.findings(
         Stream::Stdout,
         &formatted.findings,

@@ -76,7 +76,7 @@ fn fix_changed(
         write: true,
     };
 
-    let sources = Sources::OnDisk {
+    let sources = Sources {
         files: &files,
         changed_lines: &changed_lines,
         printed: &printed,
