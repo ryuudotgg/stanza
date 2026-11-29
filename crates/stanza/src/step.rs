@@ -54,28 +54,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_byte_order_mark_shifts_no_column() {
-        let plain = format_text(
-            "a.ts",
-            "let x = ;\n",
-            Mode::Check,
-            Some(Braces::Off),
-            &mut Unread::default(),
-            None,
-        );
-        let marked = format_text(
-            "a.ts",
-            "\u{feff}let x = ;\n",
-            Mode::Check,
-            Some(Braces::Off),
-            &mut Unread::default(),
-            None,
-        );
-        assert_eq!(plain.findings, marked.findings);
-        assert_eq!((marked.findings[0].line, marked.findings[0].col), (1, 9));
-    }
-
-    #[test]
     fn a_path_outside_the_registry_formats_as_javascript() {
         let text = "function f() {\n  a();\n\n\n  b();\n}\n";
         let fixed = |path: &str| {

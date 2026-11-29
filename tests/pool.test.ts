@@ -212,6 +212,50 @@ test("pooled deep inputs match serial check and fix across several chunks", () =
     expect(readFileSync(join(serial, path), "utf8")).toBe(source);
 }, 120_000);
 
+test("pooled check and fix of one file and of many files match serial and the expected counts", () => {
+  const braced = "if (a) {\n  b();\n}\n";
+  const row = (name: string) =>
+    `${name}:1:8: braces: remove the braces around this single statement body\n`;
+
+  const names = Array.from(
+    { length: THRESHOLD * 3 },
+    (_, index) => `${String(index).padStart(4, "0")}.ts`,
+  );
+
+  const dirty = names.filter((_, index) => index % 50 === 0);
+  for (const [target, check, fix] of [
+    ["0000.ts", "1 finding in 1 file, fixable with --fix\n", "rewrote 1 file, no findings left\n"],
+    [".", "4 findings in 4 files, all fixable with --fix\n", "rewrote 4 files, no findings left\n"],
+  ] as const) {
+    const directory = scratch("pool-counts");
+    const pooled = join(directory, "pooled");
+    const serial = join(directory, "serial");
+    for (const tree of [pooled, serial]) {
+      mkdirSync(tree);
+
+      for (const name of names)
+        writeFileSync(join(tree, name), dirty.includes(name) ? braced : "export {};\n");
+    }
+
+    const rows = (target === "." ? dirty : [target]).map(row).join("");
+    const checked = serialRun(serial, "--check", target);
+    expect([target, checked]).toEqual([target, { code: 1, stderr: check, stdout: rows }]);
+    expect(pooledRun(pooled, "--check", target)).toEqual(checked);
+
+    const fixed = serialRun(serial, "--fix", target);
+    expect([target, fixed]).toEqual([target, { code: 0, stderr: fix, stdout: "" }]);
+    expect(pooledRun(pooled, "--fix", target)).toEqual(fixed);
+
+    const written = snapshot(serial);
+    expect(snapshot(pooled)).toEqual(written);
+    expect(Object.keys(written)).toHaveLength(names.length);
+    expect(readFileSync(join(serial, "0000.ts"), "utf8")).toBe("if (a) b();\n");
+    expect(readFileSync(join(serial, "0050.ts"), "utf8")).toBe(
+      target === "." ? "if (a) b();\n" : braced,
+    );
+  }
+}, 120_000);
+
 test("pooled fix keeps two hard links identical to serial", () => {
   const directory = scratch("pool-links");
   const pooled = join(directory, "pooled");
