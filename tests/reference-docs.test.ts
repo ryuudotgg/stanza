@@ -402,10 +402,9 @@ test("the explain reference quotes the beyond-EOF error under exit 2", () => {
   const status = section("/reference/explain", "Exit Status");
   expect(explained.code).toBe(2);
   expect(explained.stdout).toBe("");
-  expect(explained.stderr).toBe("stanza: a.ts has 2 lines, not 99\n");
 
   expect(status).toContain('```text title="Beyond End of File"\n');
-  expect(fence(status, "Beyond End of File")).toBe(explained.stderr.trimEnd());
+  expect(`${fence(status, "Beyond End of File")}\n`).toBe(explained.stderr);
   expect(status).toContain("`stanza explain a.ts:99`");
   expect(tableAfter(status, ["exit", "meaning"]).find(([exit]) => exit === "2")?.[1]).toContain(
     "a line beyond the end of the file",

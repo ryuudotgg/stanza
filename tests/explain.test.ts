@@ -25,14 +25,6 @@ test("explain names the width and joined columns for long guards", () => {
   expect(result.stdout).toContain("line 2 joins to 174 columns, too long for one line");
 });
 
-test("explain measures an if/else by its widest arm", () => {
-  const result = explained("tests/fixtures/block-spacing/else-arms-broken.after.ts:3");
-  expect(result.code).toBe(0);
-  expect(result.stdout).toContain(
-    "line 3 has 2 arms, the widest joins to 103 columns, too long for its own line",
-  );
-});
-
 test("explain names a config source and a fitting joined guard", () => {
   const dir = scratch("explain-width");
   writeFileSync(join(dir, ".oxfmtrc.json"), '{ "printWidth": 120 }');
@@ -110,7 +102,7 @@ test("explain prints an .editorconfig max_line_length = off as unlimited", () =>
   expect(result.stdout).toContain("both guards fit on one line, the width is unlimited\n");
 });
 
-test("the width notice says the next source was used", () => {
+test("--check and explain name the width config they cannot read", () => {
   const dir = scratch("explain-unread-width");
   writeFileSync(join(dir, "package.json"), '{ "devDependencies": { "prettier": "3" } }');
   writeFileSync(
@@ -123,8 +115,7 @@ test("the width notice says the next source was used", () => {
     "function f(a: boolean) {\n  if (a) return;\n\n  if (!a) return;\n}\n",
   );
 
-  const result = run({ cwd: dir }, "--check", "a.ts");
-  expect(result.stderr).toContain(
+  expect(run({ cwd: dir }, "--check", "a.ts").stderr).toContain(
     "stanza: cannot read the line width from prettier.config.mjs, so the next source sets it",
   );
 
@@ -172,47 +163,6 @@ test("explain removes the braces once no lint config keeps them", () => {
   expect(run({ cwd: unconfigured }, "explain", "kept.ts:3").stdout).toContain(
     "result:    --fix removes the braces",
   );
-});
-
-test("explain says a missing semicolon keeps the braces", () => {
-  const result = explained("tests/fixtures/braces/asi.before.ts:2");
-  expect(result.code).toBe(0);
-  expect(result.stdout).toContain(
-    "`return {}` has no semicolon, so without braces it could continue onto `(g)();` on line 5",
-  );
-
-  expect(result.stdout).toContain("result:    the braces stay");
-});
-
-test("explain says a closing comment keeps the braces", () => {
-  const result = explained("tests/fixtures/braces/closing-comment.before.ts:18");
-  expect(result.code).toBe(0);
-  expect(result.stdout).toContain(
-    "a comment after the closing brace on line 20 would move onto the next line without it",
-  );
-
-  expect(result.stdout).toContain("result:    the braces stay");
-});
-
-test("explain says a directive keeps a labelled loop's braces", () => {
-  const result = explained("tests/fixtures/ignore/labels.before.ts:3");
-  expect(result.code).toBe(0);
-  expect(result.stdout).toContain("rule:      braces, but a stanza directive covers this body");
-  expect(result.stdout).not.toContain("--fix removes the braces");
-});
-
-test("explain lists the rules the deciding rule outranked", () => {
-  const dir = scratch("explain");
-  writeFileSync(
-    join(dir, "a.ts"),
-    "function f(a: number) {\n  const b = a;\n\n  if (!b) return;\n}\n",
-  );
-
-  const result = run({ cwd: dir }, "explain", "a.ts:4");
-  expect(result.code).toBe(0);
-  expect(result.stdout).toContain("rule:      short-body, wants no blank line");
-  expect(result.stdout).toContain("outranked: guard-join, wants no blank line");
-  expect(result.stdout).not.toContain("note:");
 });
 
 test("explain with --no-braces says the flag keeps the braces", () => {
@@ -576,74 +526,93 @@ test("explain preserves exit 1 after -- when nothing is explained", () => {
   expect(run({ cwd }, "explain", "--", "-dash.ts:1")).toEqual(expected);
 });
 
-test.each([
-  [
-    "function h() {\n  if (a) {\n    return {}\n  }\n  (g)();\n}\n",
-    2,
-    "kept by:   `return {}` has no semicolon, so without braces it could continue onto `(g)();` on line 5",
-  ],
-  [
-    "function f() {\n  if (a) {\n    g()\n  }}\n",
-    2,
-    "kept by:   the closing brace on line 4 shares its line with the `}` after it, which would be left behind without it",
-  ],
-  [
-    "if (x) {\n  go();\n} // keep\n",
-    1,
-    "kept by:   a comment after the closing brace on line 3 would move onto the next line without it",
-  ],
-  [
-    "if (x) {\n  // c\n  y();\n}\n",
-    1,
-    "kept by:   a comment on line 2 sits inside the braces but outside the statement",
-  ],
-  [
-    "if (a) {\n  if (b) c();\n} else d();\n",
-    1,
-    "kept by:   without braces, the `else` on line 3 would attach to the `if` inside them",
-  ],
-  ["do{x();}while(a);\n", 1, "kept by:   removing the braces would run two words together"],
-  [
-    "if (y) { let z = 1; }\n",
-    1,
-    "kept by:   the body is a `let` statement, and only an expression, `return`, `throw`, `break`, `continue`, `if` or loop stands without braces",
-  ],
-  ["if (s) { a(); b(); }\n", 1, "rule:      braces does not apply, the body holds 2 statements"],
-  ["if (r) {}\n", 1, "rule:      braces does not apply, the body is empty"],
-  [
-    "// stanza-ignore\nfor (;;) {\n  k();\n}\n",
-    2,
-    "rule:      braces, but a stanza directive covers this body",
-  ],
-  [
-    "// stanza-off\nif (v) {\n  w();\n}\n// stanza-on\n",
-    3,
-    "line 3 is inside a stanza-off region, so stanza leaves it alone",
-  ],
-  [
-    "function f() {\n  const response = get();\n\n  if (!response) return;\n}\n",
-    4,
-    "outranked: guard-join, wants no blank line: `response` is bound on line 2 and read by the `if` below it",
-  ],
-])("explain outside a repository on %j line %i says %s", (source, line, expected) => {
+const bracesStay = "result:    the braces stay";
+
+const brokenArms = readFileSync(
+  join(cwd, "tests/fixtures/block-spacing/else-arms-broken.after.ts"),
+  "utf8",
+);
+
+test.each<{ source: string; line: number; reason: string; absent?: string }>([
+  {
+    source: "function h() {\n  if (a) {\n    return {}\n  }\n  (g)();\n}\n",
+    line: 2,
+    reason: `kept by:   \`return {}\` has no semicolon, so without braces it could continue onto \`(g)();\` on line 5\n${bracesStay}`,
+  },
+  {
+    source: "function f() {\n  if (a) {\n    g()\n  }}\n",
+    line: 2,
+    reason: `kept by:   the closing brace on line 4 shares its line with the \`}\` after it, which would be left behind without it\n${bracesStay}`,
+  },
+  {
+    source: "if (x) {\n  go();\n} // keep\n",
+    line: 1,
+    reason: `kept by:   a comment after the closing brace on line 3 would move onto the next line without it\n${bracesStay}`,
+  },
+  {
+    source: "if (x) {\n  // c\n  y();\n}\n",
+    line: 1,
+    reason: `kept by:   a comment on line 2 sits inside the braces but outside the statement\n${bracesStay}`,
+  },
+  {
+    source: "if (a) {\n  if (b) c();\n} else d();\n",
+    line: 1,
+    reason: `kept by:   without braces, the \`else\` on line 3 would attach to the \`if\` inside them\n${bracesStay}`,
+  },
+  {
+    source: "do{x();}while(a);\n",
+    line: 1,
+    reason: `kept by:   removing the braces would run two words together\n${bracesStay}`,
+  },
+  {
+    source: "if (y) { let z = 1; }\n",
+    line: 1,
+    reason: `kept by:   the body is a \`let\` statement, and only an expression, \`return\`, \`throw\`, \`break\`, \`continue\`, \`if\` or loop stands without braces\n${bracesStay}`,
+  },
+  {
+    source: "if (s) { a(); b(); }\n",
+    line: 1,
+    reason: "rule:      braces does not apply, the body holds 2 statements",
+  },
+  { source: "if (r) {}\n", line: 1, reason: "rule:      braces does not apply, the body is empty" },
+  {
+    source: "// stanza-ignore\nfor (;;) {\n  k();\n}\n",
+    line: 2,
+    reason: "rule:      braces, but a stanza directive covers this body",
+    absent: "--fix removes the braces",
+  },
+  {
+    source: "// stanza-ignore\nlabel: for (const x of xs) {\n  use(x);\n}\n",
+    line: 2,
+    reason: "rule:      braces, but a stanza directive covers this body",
+    absent: "--fix removes the braces",
+  },
+  {
+    source: "// stanza-off\nif (v) {\n  w();\n}\n// stanza-on\n",
+    line: 3,
+    reason: "line 3 is inside a stanza-off region, so stanza leaves it alone",
+  },
+  {
+    source: "function f() {\n  const response = get();\n\n  if (!response) return;\n}\n",
+    line: 4,
+    reason:
+      "rule:      short-body, wants no blank line\nbecause:   the block holds 2 statements, each compact\noutranked: guard-join, wants no blank line: `response` is bound on line 2 and read by the `if` below it",
+    absent: "note:",
+  },
+  {
+    source: brokenArms,
+    line: 3,
+    reason:
+      "           line 3 has 2 arms, the widest joins to 103 columns, too long for its own line",
+  },
+])("explain on $source line $line gives its reason", ({ source, line, reason, absent }) => {
   const dir = scratch("explain-reason");
   writeFileSync(join(dir, "a.ts"), source);
 
   const result = run({ cwd: dir }, "explain", `a.ts:${line}`);
   expect(result.code).toBe(0);
-  expect(result.stdout).toContain(`${expected}\n`);
-});
-
-test("explain measures the widest arm outside a repository", () => {
-  const dir = scratch("explain-arms");
-  writeFileSync(
-    join(dir, "a.ts"),
-    readFileSync(join(cwd, "tests/fixtures/block-spacing/else-arms-broken.after.ts")),
-  );
-
-  expect(run({ cwd: dir }, "explain", "a.ts:3").stdout).toContain(
-    "line 3 has 2 arms, the widest joins to 103 columns, too long for its own line",
-  );
+  expect(result.stdout).toContain(`${reason}\n`);
+  if (absent !== undefined) expect(result.stdout).not.toContain(absent);
 });
 
 test("explain usage shows the delimiter after options", () => {
