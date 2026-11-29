@@ -15,7 +15,7 @@ use crate::engine::types::Mode;
 use crate::failure::Failure;
 use crate::files::{
     Caller, Changed, EmptyReason, GIT_MISSING, Location, PathSelection, Repositories, Seen,
-    StdinTarget, Targets, collect_changed, collect_files, collect_staged, empty_reasons, has_git,
+    StdinTarget, Targets, collect_changed, collect_files, collect_staged, empty_reasons,
     locate_changed, non_utf8_arguments, non_utf8_reason, stdin_target,
 };
 use crate::format::{
@@ -24,8 +24,9 @@ use crate::format::{
 use crate::os::reason;
 use crate::paths::quoted;
 use crate::pool::{cores, run_pooled, worker_count};
+use crate::session::RunSession;
 
-pub(crate) fn run_stdin(input: &str, args: &Arguments, io: &mut Io) -> i32 {
+pub(crate) fn run_stdin(input: &str, args: &Arguments, io: &mut Io, session: &RunSession) -> i32 {
     let source = match (io.stdin)() {
         Ok(source) => source,
         Err(error) => {
@@ -40,7 +41,7 @@ pub(crate) fn run_stdin(input: &str, args: &Arguments, io: &mut Io) -> i32 {
     };
 
     let spelling = Spelling::new(None, io.cwd.as_deref().ok()).quoting_typed();
-    let target = stdin_target(input, &base, &mut Repositories::default());
+    let target = stdin_target(input, &base, &mut session.repositories());
     let (path, errors) = match target {
         StdinTarget::Format { path, .. } => (Some(path), Vec::new()),
         StdinTarget::Skip(_) => (None, Vec::new()),
@@ -56,6 +57,7 @@ pub(crate) fn run_stdin(input: &str, args: &Arguments, io: &mut Io) -> i32 {
         mode: args.mode,
         braces: args.braces,
         write: false,
+        directories: &session.directories,
     };
 
     let mut outcome = path.map(|path| {
@@ -115,6 +117,7 @@ pub(crate) fn run_paths(
     non_utf8: &[OsString],
     args: &Arguments,
     io: &mut Io,
+    session: &RunSession,
 ) -> i32 {
     if paths.iter().any(String::is_empty) {
         io.error(
@@ -131,7 +134,7 @@ pub(crate) fn run_paths(
         return 2;
     };
 
-    let mut repositories = Repositories::default();
+    let mut repositories = session.repositories();
     let mut selected = collect_files(paths, &base, false, &mut repositories);
     let arguments = non_utf8_arguments(non_utf8, &base, &mut repositories);
     selected.failures.extend(arguments.failures);
@@ -172,13 +175,14 @@ pub(crate) fn run_paths(
         (Vec::new(), Some(generated))
     };
 
-    if !has_git() {
+    if !session.git.has_git() {
         io.notice(Program::Stanza, GIT_MISSING);
     }
 
     let cwd = io.cwd.clone().ok();
     let spelling = Spelling::new(Some(&selection_base), cwd.as_deref());
-    format_selected(Ok((selected, empty)), &spelling, generated, args, io)
+    let selected = Ok((selected, empty));
+    format_selected(selected, &spelling, generated, args, io, session)
 }
 
 struct Explanation {
@@ -232,18 +236,18 @@ impl Explanation {
     }
 }
 
-pub(crate) fn run_changed(hunks: bool, args: &Arguments, io: &mut Io) -> i32 {
+pub(crate) fn run_changed(hunks: bool, args: &Arguments, io: &mut Io, session: &RunSession) -> i32 {
     let Some(base) = required_cwd(io) else {
         return 2;
     };
 
-    let selected = select_changed(&base, hunks).map(|selected| (selected, Vec::new()));
+    let selected = select_changed(&base, hunks, session).map(|selected| (selected, Vec::new()));
     let spelling = Spelling::new(Some(&base), Some(&base));
-    format_selected(selected, &spelling, None, args, io)
+    format_selected(selected, &spelling, None, args, io, session)
 }
 
-fn select_changed(base: &str, hunks: bool) -> Result<PathSelection, Failure> {
-    let mut repositories = Repositories::default();
+fn select_changed(base: &str, hunks: bool, session: &RunSession) -> Result<PathSelection, Failure> {
+    let mut repositories = session.repositories();
     let caller = Caller::Cli;
     let location = locate_changed(Targets::Directory(base), caller, hunks, &mut repositories)
         .pop()
@@ -258,6 +262,7 @@ fn format_selected(
     generated: Option<Box<dyn FnOnce() -> Vec<String>>>,
     args: &Arguments,
     io: &mut Io,
+    session: &RunSession,
 ) -> i32 {
     let (collected, empty) = match selected {
         Ok(selected) => selected,
@@ -289,6 +294,7 @@ fn format_selected(
         mode: args.mode,
         braces: args.braces,
         write: true,
+        directories: &session.directories,
     };
 
     let sources = Sources {
@@ -390,12 +396,12 @@ fn summarize(args: &Arguments, io: &mut Io, formatted: &Formatted, errors: &[Str
     }
 }
 
-pub(crate) fn run_staged(hunks: bool, args: &Arguments, io: &mut Io) -> i32 {
+pub(crate) fn run_staged(hunks: bool, args: &Arguments, io: &mut Io, session: &RunSession) -> i32 {
     let Some(cwd) = required_cwd(io) else {
         return 2;
     };
 
-    let mut collected = collect_staged(&cwd, &mut Repositories::default(), hunks);
+    let mut collected = collect_staged(&cwd, &mut session.repositories(), hunks);
     let blobs = match &mut collected {
         Ok(staged) => {
             warn_submodules(io, &staged.submodules);
@@ -419,6 +425,7 @@ pub(crate) fn run_staged(hunks: bool, args: &Arguments, io: &mut Io) -> i32 {
         mode: args.mode,
         braces: args.braces,
         write: false,
+        directories: &session.directories,
     };
 
     let formatted = format_inputs(inputs, &run);

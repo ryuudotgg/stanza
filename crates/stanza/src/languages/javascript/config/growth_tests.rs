@@ -7,6 +7,7 @@ use super::layers::Config;
 use super::module::Session;
 use super::tests::{decided, dir_with, shared_config};
 use super::yaml;
+use crate::directories::Directories;
 use crate::paths::dirname;
 use crate::testing::scratch::Scratch;
 use crate::testing::timing::{LINEAR_GROWTH_CAP, assert_bounded, cpu_ms, on_deep_stack, ratio};
@@ -266,7 +267,7 @@ fn decide_every_root(file: &str) {
         let dir = entry.unwrap().path();
         if dir.is_dir() {
             let target = Target::files_in(&dir.to_string_lossy(), Some(".ts"));
-            let found = Family::Flat.decide(&config, &target);
+            let found = Family::Flat.decide(&config, &target, &Directories::default());
             assert_eq!(
                 found.map(|found| found.setting),
                 Some(Setting::Off),
@@ -559,7 +560,11 @@ fn bounded_yaml_growth_malformed_flow_nesting_stays_linear() {
 }
 
 fn decide_all(file: &str) {
-    brace_decisions(&Target::files_in(dirname(file), Some(".ts"))).unwrap();
+    brace_decisions(
+        &Target::files_in(dirname(file), Some(".ts")),
+        &Directories::default(),
+    )
+    .unwrap();
 }
 
 fn assert_level_shape(name: &'static str, next: fn(&str) -> String, decision: (Family, Setting)) {
@@ -606,7 +611,13 @@ fn shared_oxlint_extends_stay_linear() {
 fn decided_by(reader: &Config, dir: &str) -> Vec<Decision> {
     READERS
         .into_iter()
-        .filter_map(|family| family.decide(reader, &Target::files_in(dir, None)))
+        .filter_map(|family| {
+            family.decide(
+                reader,
+                &Target::files_in(dir, None),
+                &Directories::default(),
+            )
+        })
         .collect()
 }
 
@@ -701,9 +712,11 @@ fn per_file_lint_growth() {
                     .collect();
                 let config = Config::default();
                 let mut enforced = 0;
+                let directories = Directories::default();
                 let spent = cpu_ms(|| {
                     for path in &paths {
-                        let decision = Family::Flat.decide(&config, &Target::file(path));
+                        let decision =
+                            Family::Flat.decide(&config, &Target::file(path), &directories);
                         enforced +=
                             usize::from(decision.is_some_and(|found| found.setting == Setting::On));
                     }

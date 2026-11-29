@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 use super::super::editor_glob::{Rules, SectionGlob, SectionPath};
 use super::super::object::array_index;
 use super::{Columns, Formatter, Setting, UseTabs, candidate, read_text};
-use crate::directories::holds;
+use crate::directories::Directories;
 use crate::memo::Memo;
 use crate::paths::{dirname, join, relative};
 use crate::text::js_trim;
@@ -509,6 +509,7 @@ pub(super) fn editorconfig(
     anchor: Option<&str>,
     formatter: Formatter,
     own: Option<&Setting>,
+    directories: &Directories,
 ) -> EditorValues {
     let reader = Reader::of(formatter);
     let mut properties = Properties::default();
@@ -516,7 +517,7 @@ pub(super) fn editorconfig(
     let mut nearest = None;
     let mut dir = anchor.unwrap_or_else(|| dirname(path));
     loop {
-        let present = holds(dir, ".editorconfig");
+        let present = directories.holds(dir, ".editorconfig");
         let mut root = false;
         if present {
             let found = parsed_editor(dir);

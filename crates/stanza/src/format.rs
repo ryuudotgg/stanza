@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
+use crate::directories::Directories;
 use crate::engine::rules::Rule;
 use crate::engine::types::{
     Braces, FileFindings, FileResult, Finding, Fixed, Located, Mode, compare_in_file,
@@ -36,13 +37,14 @@ pub fn format_text(
     braces: Option<Braces>,
     unread: &mut Unread,
     lines: Option<Changed>,
+    directories: &Directories,
 ) -> FileResult {
     let body = without_mark(text);
     let mark = &text[..text.len() - body.len()];
     let entry = source_entry(path);
-    let width = entry.width(path);
+    let width = entry.width(path, directories);
     unread.width.extend(width.unread.iter().cloned());
-    let mut braces = entry.braces(path, braces);
+    let mut braces = entry.braces(path, braces, directories);
     if let BraceRule::Config(setting) = &mut braces {
         unread.braces.append(&mut setting.unread);
     }
@@ -72,10 +74,11 @@ pub struct Input {
     pub lines: Option<Changed>,
 }
 
-pub struct Run {
+pub struct Run<'s> {
     pub mode: Mode,
     pub braces: Option<Braces>,
     pub write: bool,
+    pub directories: &'s Directories,
 }
 
 #[derive(Default)]
@@ -195,8 +198,17 @@ pub fn format_file(input: Input, run: &Run) -> Outcome {
         #[cfg(test)]
         assert!(!path.ends_with(PANICS), "injected panic");
         text.as_deref().map(|text| {
-            (!is_generated_header(text))
-                .then(|| format_text(&path, text, run.mode, run.braces, &mut unread, lines))
+            (!is_generated_header(text)).then(|| {
+                format_text(
+                    &path,
+                    text,
+                    run.mode,
+                    run.braces,
+                    &mut unread,
+                    lines,
+                    run.directories,
+                )
+            })
         })
     });
 
@@ -278,6 +290,7 @@ mod tests {
                 Some(Braces::Off),
                 &mut Unread::default(),
                 None,
+                &Directories::default(),
             )
             .fixed
             .map(|fixed| fixed.text)
@@ -425,6 +438,7 @@ mod tests {
             mode: Mode::Fix,
             braces: Some(Braces::Off),
             write: false,
+            directories: &Directories::default(),
         };
 
         let outcome = format_file(input, &run);

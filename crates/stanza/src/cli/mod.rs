@@ -14,6 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use crate::engine::rules::RULES;
 use crate::os::reason;
 use crate::panic::catch_panic;
+use crate::session::RunSession;
 use args::Source;
 use explain::run_explain;
 use failure::invalid_name;
@@ -124,13 +125,16 @@ fn dispatch(command: &Command, io: &mut Io) -> i32 {
             program.failure_code()
         }
         Command::Hook(flags) => run_hook(flags, io).code(),
-        Command::Explain(args) => run_explain(args, io),
-        Command::Format(args) => match &args.source {
-            Source::Paths { paths, non_utf8 } => run_paths(paths, non_utf8, args, io),
-            Source::Changed { hunks } => run_changed(*hunks, args, io),
-            Source::Staged { hunks } => run_staged(*hunks, args, io),
-            Source::Stdin(input) => run_stdin(input, args, io),
-        },
+        Command::Explain(args) => run_explain(args, io, &RunSession::start()),
+        Command::Format(args) => {
+            let session = RunSession::start();
+            match &args.source {
+                Source::Paths { paths, non_utf8 } => run_paths(paths, non_utf8, args, io, &session),
+                Source::Changed { hunks } => run_changed(*hunks, args, io, &session),
+                Source::Staged { hunks } => run_staged(*hunks, args, io, &session),
+                Source::Stdin(input) => run_stdin(input, args, io, &session),
+            }
+        }
     }
 }
 

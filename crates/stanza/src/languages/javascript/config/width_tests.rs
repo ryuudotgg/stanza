@@ -24,7 +24,7 @@ impl Width {
 }
 
 fn width_at(root: &Scratch, path: &str) -> Width {
-    formatter_width(&root.join(path))
+    formatter_width(&root.join(path), &Directories::default())
 }
 
 fn columns_at(root: &Scratch, path: &str) -> usize {
@@ -43,6 +43,7 @@ fn fixed(root: &Scratch, path: &str, text: &str) -> Option<String> {
         None,
         &mut Unread::default(),
         None,
+        &Directories::default(),
     );
 
     result.fixed.map(|fixed| {
@@ -616,6 +617,7 @@ fn unread_editorconfig_files_fall_back_without_a_finding() {
         None,
         &mut Unread::default(),
         None,
+        &Directories::default(),
     );
 
     assert!(
@@ -694,7 +696,7 @@ fn width_caches_the_resolved_real_path() {
     symlink(root.path(), &link).unwrap();
 
     let first = width_at(&root, "src/a.ts");
-    let linked = formatter_width(&format!("{link}/src/a.ts"));
+    let linked = formatter_width(&format!("{link}/src/a.ts"), &Directories::default());
     assert_eq!(first.columns(), 90);
     assert_eq!(linked, first);
 }

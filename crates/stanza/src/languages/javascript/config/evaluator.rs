@@ -7,6 +7,7 @@ use super::data::{Data, Mirror};
 use super::evaluate::Value;
 use super::family::{Decision, READERS};
 use super::layers::Config;
+use crate::directories::Directories;
 
 #[derive(Default)]
 struct Evaluator {
@@ -68,13 +69,13 @@ pub fn force(address: usize, key: &str) -> Data {
     })
 }
 
-pub fn decisions(target: &Target) -> (Vec<Decision>, bool) {
+pub fn decisions(target: &Target, directories: &Directories) -> (Vec<Decision>, bool) {
     evaluated(|evaluator| {
         let config = &evaluator.config;
         config.varies.set(false);
         let decisions = READERS
             .into_iter()
-            .filter_map(|reader| reader.decide(config, target))
+            .filter_map(|reader| reader.decide(config, target, directories))
             .collect();
 
         (decisions, config.varies.get())

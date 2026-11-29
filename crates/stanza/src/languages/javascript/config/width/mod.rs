@@ -17,7 +17,7 @@ use super::find::{Loader, Manifest, json_file, manifest, resolve_exported};
 use super::module::script_name;
 use super::override_glob::{Anchor, OverrideGlob, Target};
 use super::yaml;
-use crate::directories::{holds, real_directory};
+use crate::directories::Directories;
 use crate::engine::doc::Ruler;
 use crate::languages::{FALLBACK_COLUMNS, FALLBACK_LAYOUT, Layout, Limit};
 use crate::memo::Memo;
@@ -511,18 +511,21 @@ fn candidate(dir: &str, name: &str) -> String {
     join(dir, name)
 }
 
-fn directory(dir: &str) -> Arc<Directory> {
-    DIRECTORIES.get(dir, || Arc::new(listed_configs(dir)))
+fn directory(dir: &str, directories: &Directories) -> Arc<Directory> {
+    DIRECTORIES.get(dir, || Arc::new(listed_configs(dir, directories)))
 }
 
-fn listed_configs(dir: &str) -> Directory {
+fn listed_configs(dir: &str, directories: &Directories) -> Directory {
     let mut found = Directory {
         configs: Vec::new(),
         unread: Vec::new(),
     };
 
     let mut prettier_found = false;
-    for name in FILES.into_iter().filter(|name| holds(dir, name)) {
+    for name in FILES
+        .into_iter()
+        .filter(|name| directories.holds(dir, name))
+    {
         let prettier = Formatter::of(name) == Formatter::Prettier;
         if prettier && prettier_found {
             continue;
@@ -567,9 +570,9 @@ pub(super) fn manifest_formatters(dir: &str) -> Vec<Formatter> {
     .collect()
 }
 
-fn dependent(dir: &str) -> Option<Arc<Dependencies>> {
+fn dependent(dir: &str, directories: &Directories) -> Option<Arc<Dependencies>> {
     DEPENDENCIES.get(dir, || {
-        if holds(dir, "package.json") {
+        if directories.holds(dir, "package.json") {
             let formatters = manifest_formatters(dir);
             if !formatters.is_empty() {
                 return Some(Arc::new(Dependencies {
@@ -583,7 +586,7 @@ fn dependent(dir: &str) -> Option<Arc<Dependencies>> {
         if parent == dir {
             None
         } else {
-            dependent(parent)
+            dependent(parent, directories)
         }
     })
 }
@@ -888,16 +891,28 @@ fn anchor<'a>(
     }
 }
 
-fn resolved_width(setting: &Setting, config: &ConfigFile, file: &str) -> Columns {
+fn resolved_width(
+    setting: &Setting,
+    config: &ConfigFile,
+    file: &str,
+    directories: &Directories,
+) -> Columns {
     let formatter = config.formatter;
     setting
         .columns
         .or_else(|| {
             (setting.editorconfig && formatter != Formatter::Biome).then(|| {
                 let anchor = anchor(formatter, Some(config), None);
-                editorconfig(file, &mut Vec::new(), anchor, formatter, Some(setting))
-                    .width
-                    .map(|(columns, _)| columns)
+                editorconfig(
+                    file,
+                    &mut Vec::new(),
+                    anchor,
+                    formatter,
+                    Some(setting),
+                    directories,
+                )
+                .width
+                .map(|(columns, _)| columns)
             })?
         })
         .unwrap_or(Columns::Count(formatter.default_width() as f64))
@@ -913,22 +928,24 @@ fn absolute(path: &str) -> String {
     resolve(&cwd, path)
 }
 
-pub fn formatter_width(path: &str) -> Width {
+pub fn formatter_width(path: &str, directories: &Directories) -> Width {
     let resolved = absolute(path);
     let parent = dirname(&resolved);
-    let dir = real_directory(parent).unwrap_or_else(|_| parent.to_owned());
+    let dir = directories
+        .real_directory(parent)
+        .unwrap_or_else(|_| parent.to_owned());
     let file = join(&dir, basename(path));
-    measure(&dir, &file)
+    measure(&dir, &file, directories)
 }
 
-fn measure(dir: &str, file: &str) -> Width {
+fn measure(dir: &str, file: &str, directories: &Directories) -> Width {
     let mut unread = Vec::new();
-    let dependency = dependent(dir);
+    let dependency = dependent(dir, directories);
 
     let mut choices: Vec<(Arc<ConfigFile>, Setting)> = Vec::new();
     let mut current = dir;
     loop {
-        let found = directory(current);
+        let found = directory(current, directories);
         unread.extend(found.unread.iter().cloned());
         let mut valid = Vec::new();
         for config in &found.configs {
@@ -969,7 +986,7 @@ fn measure(dir: &str, file: &str) -> Width {
     if ranked.len() > 1 {
         let widths: Vec<Columns> = choices
             .iter()
-            .map(|(config, setting)| resolved_width(setting, config, file))
+            .map(|(config, setting)| resolved_width(setting, config, file, directories))
             .collect();
 
         ranked.sort_by(|&left, &right| widths[left].rank().total_cmp(&widths[right].rank()));
@@ -995,6 +1012,7 @@ fn measure(dir: &str, file: &str) -> Width {
             anchor(formatter, config, manifest),
             formatter,
             own,
+            directories,
         )
     });
 

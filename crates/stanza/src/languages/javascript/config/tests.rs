@@ -9,6 +9,7 @@ use super::family::Family;
 use super::layers::Config;
 use super::module::{Session, parses};
 use super::{brace_decisions, braces_setting, settled};
+use crate::directories::Directories;
 use crate::testing::scratch::Scratch;
 
 pub(super) fn dir_with(files: &[(&str, &str)]) -> Scratch {
@@ -21,15 +22,23 @@ pub(super) fn dir_with(files: &[(&str, &str)]) -> Scratch {
 }
 
 fn enforced(dir: &str) -> bool {
-    settled(&brace_decisions(&Target::files_in(dir, None)).unwrap()).enforced
+    settled(&brace_decisions(&Target::files_in(dir, None), &Directories::default()).unwrap())
+        .enforced
 }
 
 fn enforced_for(dir: &str, extension: &str) -> bool {
-    settled(&brace_decisions(&Target::files_in(dir, Some(extension))).unwrap()).enforced
+    settled(
+        &brace_decisions(
+            &Target::files_in(dir, Some(extension)),
+            &Directories::default(),
+        )
+        .unwrap(),
+    )
+    .enforced
 }
 
 pub(super) fn decided(dir: &str, extension: Option<&str>) -> Vec<(Family, Setting, Vec<String>)> {
-    brace_decisions(&Target::files_in(dir, extension))
+    brace_decisions(&Target::files_in(dir, extension), &Directories::default())
         .unwrap()
         .into_iter()
         .map(|decision| (decision.family, decision.setting, decision.files))
@@ -88,7 +97,7 @@ fn distinct_flat_scopes_exhaust_the_expansion_budget() {
     );
 
     assert_eq!(
-        braces_setting(&dir.join("a.ts")).unread,
+        braces_setting(&dir.join("a.ts"), &Directories::default()).unread,
         [dir.join("eslint.config.js")]
     );
 }
@@ -265,7 +274,11 @@ fn settings_read_by(reader: Family, dir: &Scratch, names: &[&str]) -> Vec<Settin
         .iter()
         .map(|name| {
             reader
-                .decide(&config, &Target::files_in(&dir.join(name), Some(".ts")))
+                .decide(
+                    &config,
+                    &Target::files_in(&dir.join(name), Some(".ts")),
+                    &Directories::default(),
+                )
                 .unwrap()
                 .setting
         })
@@ -547,7 +560,7 @@ fn stable_import_cycles() {
         let prettier = session.exported(&file, "default", &Rc::default());
         if lint_between {
             let target = Target::files_in(&width_between.join("b"), Some(".ts"));
-            Family::Flat.decide(&config, &target);
+            Family::Flat.decide(&config, &target, &Directories::default());
         }
 
         format!("{:?}", property(session, &prettier, "printWidth"))
@@ -581,7 +594,10 @@ fn stable_import_cycles() {
     );
 
     let target = Target::files_in(&width_first.join("a"), Some(".ts"));
-    let setting = Family::Flat.decide(&config, &target).unwrap().setting;
+    let setting = Family::Flat
+        .decide(&config, &target, &Directories::default())
+        .unwrap()
+        .setting;
     assert_eq!(setting, Setting::Unknown, "a after a width read");
 }
 
@@ -1681,7 +1697,7 @@ fn plugin_brace_presets() {
                 assert_eq!(settings(installed.path()), [expected], "{text}");
                 if expected == Setting::Unknown {
                     assert_eq!(
-                        braces_setting(&installed.join("a.ts")).unread,
+                        braces_setting(&installed.join("a.ts"), &Directories::default()).unread,
                         [installed.join(name)]
                     );
                 }
@@ -1693,7 +1709,7 @@ fn plugin_brace_presets() {
                     "missing {text}"
                 );
                 assert_eq!(
-                    braces_setting(&missing.join("a.ts")).unread,
+                    braces_setting(&missing.join("a.ts"), &Directories::default()).unread,
                     [missing.join(name)]
                 );
             }
@@ -4232,7 +4248,7 @@ fn biome_json_inheritance_leaves_a_cycle_unknown() {
 #[test]
 fn biome_json_walk_keeps_rule_precedence() {
     let at = |file: String| -> Vec<(Family, Setting, Vec<String>)> {
-        brace_decisions(&Target::file(&file))
+        brace_decisions(&Target::file(&file), &Directories::default())
             .unwrap()
             .into_iter()
             .map(|decision| (decision.family, decision.setting, decision.files))
@@ -4318,7 +4334,7 @@ fn biome_json_inheritance_lets_an_eslint_curly_hide_an_unread_base() {
     ]);
 
     assert_eq!(
-        braces_setting(&dir.join("a.js")),
+        braces_setting(&dir.join("a.js"), &Directories::default()),
         super::BracesSetting {
             enforced: true,
             unread: Vec::new()
@@ -4515,7 +4531,11 @@ fn per_file_lint_braces() {
         for (name, text) in per_file_configs(root, scoped, files, excluded) {
             let dir = dir_with(&[(name, &text), ("src/.keep", "")]);
             let found = paths.map(|path| {
-                settled(&brace_decisions(&Target::file(&dir.join(path))).unwrap()).enforced
+                settled(
+                    &brace_decisions(&Target::file(&dir.join(path)), &Directories::default())
+                        .unwrap(),
+                )
+                .enforced
             });
 
             assert_eq!(found, expected, "{name}: {text}");
@@ -4528,7 +4548,7 @@ fn per_file_lint_braces_reach_the_folder_memo() {
     for (name, text) in per_file_configs("off", "error", &["**/*.config.ts"], None) {
         let dir = dir_with(&[(name, &text), ("src/.keep", "")]);
         let found = ["src/a.ts", "src/vite.config.ts", "src/b.ts"]
-            .map(|path| braces_setting(&dir.join(path)).enforced);
+            .map(|path| braces_setting(&dir.join(path), &Directories::default()).enforced);
 
         assert_eq!(found, [false, true, false], "{name}: {text}");
     }
@@ -4538,7 +4558,8 @@ fn per_file_lint_braces_reach_the_folder_memo() {
         r#"export default [{rules:{curly:"off"}},{files:["src/**"],rules:{curly:"error"}}];"#,
     )]);
 
-    let found = ["src/a.ts", "lib/a.ts"].map(|path| braces_setting(&dir.join(path)).enforced);
+    let found = ["src/a.ts", "lib/a.ts"]
+        .map(|path| braces_setting(&dir.join(path), &Directories::default()).enforced);
     assert_eq!(found, [true, false]);
 }
 
@@ -5425,7 +5446,8 @@ fn module_config_writes() {
 #[test]
 fn family_scope_keys_keep_their_modes() {
     let enforced_at = |dir: &Scratch, path: &str| {
-        settled(&brace_decisions(&Target::file(&dir.join(path))).unwrap()).enforced
+        settled(&brace_decisions(&Target::file(&dir.join(path)), &Directories::default()).unwrap())
+            .enforced
     };
 
     let decisions = |name: &str, config: &str| {
@@ -5636,7 +5658,9 @@ fn manifest_consumers_share_one_parse() {
     const OFF: &str = r#"export default { rules: { curly: "off" } };"#;
     const IMPORT: &str = r#"import local from "local"; export default [local];"#;
 
-    let width = |root: &Scratch, path: &str| -> Width { formatter_width(&root.join(path)) };
+    let width = |root: &Scratch, path: &str| -> Width {
+        formatter_width(&root.join(path), &Directories::default())
+    };
 
     for package_first in [true, false] {
         let root = dir_with(&[
@@ -5768,7 +5792,10 @@ fn an_unreadable_legacy_manifest_reads_unknown_and_unread() {
         decided(dir.path(), Some(".ts")),
         [(Family::Legacy, Setting::Unknown, vec![manifest.clone()])]
     );
-    assert_eq!(braces_setting(&dir.join("a.ts")).unread, [manifest]);
+    assert_eq!(
+        braces_setting(&dir.join("a.ts"), &Directories::default()).unread,
+        [manifest]
+    );
 }
 
 #[test]

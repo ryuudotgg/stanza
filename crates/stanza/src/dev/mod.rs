@@ -6,8 +6,9 @@ use std::io::Write;
 use serde_json::json;
 
 use crate::cli::failure::{Spelling, lines};
-use crate::files::{GIT_MISSING, Repositories, collect_files, has_git, is_generated_header};
+use crate::files::{GIT_MISSING, collect_files, is_generated_header};
 use crate::paths::resolve;
+use crate::session::RunSession;
 
 // The CLI skips these files while formatting, but batch formats whatever it is sent.
 fn generated_header(path: &str) -> bool {
@@ -17,11 +18,11 @@ fn generated_header(path: &str) -> bool {
         .is_some_and(|text| is_generated_header(&text))
 }
 
-fn select(args: &[String], cwd: &str) -> Result<String, String> {
+fn select(args: &[String], cwd: &str, session: &RunSession) -> Result<String, String> {
     let keep_generated = args.first().is_some_and(|arg| arg == "--keep-generated");
     let paths = &args[usize::from(keep_generated)..];
     let paths = paths.strip_prefix(&["--".to_owned()]).unwrap_or(paths);
-    let selected = collect_files(paths, cwd, keep_generated, &mut Repositories::default());
+    let selected = collect_files(paths, cwd, keep_generated, &mut session.repositories());
     let files: Vec<&String> = selected
         .files
         .iter()
@@ -31,7 +32,7 @@ fn select(args: &[String], cwd: &str) -> Result<String, String> {
     let printed = json!({
         "files": files,
         "errors": lines(&selected.failures, &Spelling::new(Some(cwd), None)),
-        "warnings": if has_git() { vec![] } else { vec![GIT_MISSING] },
+        "warnings": if session.git.has_git() { vec![] } else { vec![GIT_MISSING] },
         "submodules": selected.submodules,
         "optedOut": selected.opted_out,
     });
@@ -43,9 +44,11 @@ const USAGE: &str = "Usage: stanza-dev batch\n       stanza-dev select [--keep-g
 
 pub fn run(args: &[String], cwd: &str) -> u8 {
     let printed = match args.split_first() {
-        Some((command, rest)) if command == "select" => select(rest, cwd),
+        Some((command, rest)) if command == "select" => select(rest, cwd, &RunSession::start()),
         Some((command, [])) if command == "catalog" => Ok(catalog::catalog()),
-        Some((command, [])) if command == "batch" => batch::batch(cwd).map(|()| String::new()),
+        Some((command, [])) if command == "batch" => {
+            batch::batch(cwd, &RunSession::start()).map(|()| String::new())
+        }
         _ => Err(String::new()),
     };
 

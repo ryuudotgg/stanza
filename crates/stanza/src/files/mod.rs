@@ -14,10 +14,11 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use crate::directories::{listed, listed_file, real_directory};
+use crate::directories::Directories;
 use crate::failure::{Cause, Failure, GitFailure};
 use crate::languages::{Candidacy, candidacy, entry_for, is_candidate, prunes};
 use crate::os::{access, realpath, reason};
@@ -32,7 +33,7 @@ use walk::fallback_files;
 
 pub use changed::{Caller, StagedFile, Targets, collect_changed, collect_staged, locate_changed};
 pub use diff::Changed;
-pub use git::{GIT_MISSING, Location, Repositories, has_git};
+pub use git::{GIT_MISSING, Git, Location, Repositories};
 
 #[derive(Clone, Copy)]
 enum Anchor {
@@ -651,20 +652,30 @@ pub fn within(root: &str, path: &str) -> bool {
     from_root != ".." && !from_root.starts_with("../") && !is_absolute(&from_root)
 }
 
-#[derive(Default)]
 struct Anchors {
+    directories: Arc<Directories>,
     prefixes: HashMap<(String, String), String>,
 }
 
 impl Anchors {
+    fn new(directories: Arc<Directories>) -> Self {
+        Anchors {
+            directories,
+            prefixes: HashMap::new(),
+        }
+    }
+
     fn prefix(&mut self, anchor: &str, dir: &str) -> &str {
+        let directories = &self.directories;
         self.prefixes
             .entry((anchor.to_owned(), dir.to_owned()))
             .or_insert_with(|| {
                 let mut current = dir;
                 loop {
                     if Path::new(current).exists()
-                        && real_directory(current).is_ok_and(|real| real == anchor)
+                        && directories
+                            .real_directory(current)
+                            .is_ok_and(|real| real == anchor)
                     {
                         return relative(current, dir);
                     }
@@ -728,14 +739,16 @@ fn file_realpath(path: &str) -> Result<String, Unresolved> {
 
 // realpath returns the name in its on disk case and normalization, so only an exact listing match may join.
 // The caller has ruled out a symlink, which realpath would follow.
-fn listed_file_realpath(path: &str) -> Result<String, Unresolved> {
+fn listed_file_realpath(directories: &Directories, path: &str) -> Result<String, Unresolved> {
     let dir = dirname(path);
     let name = basename(path);
-    if !listed(dir, name) {
+    if !directories.listed(dir, name) {
         return file_realpath(path);
     }
 
-    let real = real_directory(dir).map_err(|error| Unresolved::new(dir, error))?;
+    let real = directories
+        .real_directory(dir)
+        .map_err(|error| Unresolved::new(dir, error))?;
     Ok(join(&real, name))
 }
 
@@ -910,8 +923,8 @@ impl Listed {
     }
 }
 
-fn listed_regular(path: &str) -> io::Result<bool> {
-    match listed_file(dirname(path), basename(path)) {
+fn listed_regular(directories: &Directories, path: &str) -> io::Result<bool> {
+    match directories.listed_file(dirname(path), basename(path)) {
         Some(regular) => Ok(regular),
         None => fs::symlink_metadata(path).map(|meta| meta.is_file()),
     }
@@ -1019,7 +1032,7 @@ fn directory_files(
                 return false;
             }
 
-            match listed_regular(path) {
+            match listed_regular(&anchors.directories, path) {
                 Ok(regular) => regular,
                 Err(error) => {
                     if !missing(&error) {
@@ -1039,7 +1052,7 @@ fn directory_files(
 
     let mut inside = Candidates::default();
     for (file, candidacy) in files {
-        match listed_file_realpath(&file) {
+        match listed_file_realpath(&anchors.directories, &file) {
             Ok(real) if within(root, &real) => inside.add(real, candidacy, false, argument),
             Ok(_) => {}
             Err(unresolved) if missing(&unresolved.error) => {}
@@ -1128,7 +1141,7 @@ pub fn collect_files(
     let mut submodules = Vec::new();
 
     let mut seen = vec![Seen::default(); paths.len()];
-    let mut anchors = Anchors::default();
+    let mut anchors = Anchors::new(repositories.directories());
     for (argument, input) in paths.iter().enumerate() {
         let path = supplied(cwd, input);
         let kind = fs::symlink_metadata(&path).and_then(|meta| {
@@ -1218,7 +1231,7 @@ pub fn collect_files(
         let real = if link {
             file_realpath(&path)
         } else {
-            listed_file_realpath(&path)
+            listed_file_realpath(&anchors.directories, &path)
         };
 
         let file = match real {
@@ -1454,6 +1467,7 @@ fn listed_generated(
     folder: &ListedFolder,
     repositories: &mut Repositories,
 ) -> (Vec<(String, Candidacy)>, Vec<PathBuf>) {
+    let directories = repositories.directories();
     let listing = repositories.directory_listing(&folder.dir);
     let Ok(result) = &*listing else {
         return (Vec::new(), Vec::new());
@@ -1468,9 +1482,9 @@ fn listed_generated(
         .filter_map(|path| {
             let file = resolve(&folder.dir, path);
             let regular = !links.through_link(dirname(&file))
-                && listed_regular(&file).is_ok_and(|regular| regular);
+                && listed_regular(&directories, &file).is_ok_and(|regular| regular);
 
-            let real = listed_file_realpath(&file)
+            let real = listed_file_realpath(&directories, &file)
                 .ok()
                 .filter(|real| regular && within(&folder.root, real))?;
 
@@ -1580,7 +1594,7 @@ pub fn empty_reasons(
         .collect();
 
     let generated = generated_verdicts(selection, repositories);
-    let mut anchors = Anchors::default();
+    let mut anchors = Anchors::new(repositories.directories());
     let mut reasons = Vec::new();
     for (((path, kind), seen), generated) in arguments
         .into_iter()
@@ -1685,8 +1699,12 @@ pub fn stdin_target(input: &str, cwd: &str, repositories: &mut Repositories) -> 
     let root = match repositories.locate(&real) {
         Location::Failed(error) => return StdinTarget::Failed(Failure::bare(error.into())),
         Location::Outside
-            if Anchors::default().selected_below(dirname(&file), &path, &file, false)
-                == Candidacy::Yes =>
+            if Anchors::new(repositories.directories()).selected_below(
+                dirname(&file),
+                &path,
+                &file,
+                false,
+            ) == Candidacy::Yes =>
         {
             return StdinTarget::Format {
                 path: file,
@@ -1705,7 +1723,8 @@ pub fn stdin_target(input: &str, cwd: &str, repositories: &mut Repositories) -> 
         })
     };
 
-    let candidacy = Anchors::default().selected_below(&root, &path, &file, false);
+    let candidacy =
+        Anchors::new(repositories.directories()).selected_below(&root, &path, &file, false);
     if candidacy == Candidacy::No {
         let mut skipped = Candidates::default();
         skipped.push(file, Candidacy::Yes);

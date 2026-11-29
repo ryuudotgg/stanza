@@ -5,15 +5,15 @@ use super::{Io, Program, required_cwd};
 use crate::engine::explain::Request;
 use crate::failure::Failure;
 use crate::files::{
-    EmptyReason, GIT_MISSING, Repositories, collect_files, empty_reasons, has_git,
-    is_generated_header, missing, supplied,
+    EmptyReason, GIT_MISSING, collect_files, empty_reasons, is_generated_header, missing, supplied,
 };
 use crate::format::{decode, without_mark};
 use crate::languages::entry_for;
 use crate::os::{realpath, reason};
 use crate::paths::shown;
+use crate::session::RunSession;
 
-pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io) -> i32 {
+pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io, session: &RunSession) -> i32 {
     let Some(cwd) = required_cwd(io) else {
         return 2;
     };
@@ -57,7 +57,7 @@ pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io) -> i32 {
     };
 
     let named = std::slice::from_ref(&args.path);
-    let mut repositories = Repositories::default();
+    let mut repositories = session.repositories();
     let selection = collect_files(named, &cwd, false, &mut repositories);
     if !selection.failures.is_empty() {
         for error in lines(&selection.failures, &Spelling::new(Some(&cwd), Some(&cwd))) {
@@ -67,7 +67,7 @@ pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io) -> i32 {
         return 2;
     }
 
-    if !has_git() {
+    if !session.git.has_git() {
         io.notice(Program::Stanza, GIT_MISSING);
     }
 
@@ -116,9 +116,10 @@ pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io) -> i32 {
         path: &path,
         text: body,
         display: &display,
+        directories: &session.directories,
     };
 
-    let settings = entry.settings(&path, args.braces);
+    let settings = entry.settings(&path, args.braces, &session.directories);
     let result = entry
         .explain(&request, &settings, &[args.line])
         .map(|lines| lines.into_iter().next().expect("one line was asked"));

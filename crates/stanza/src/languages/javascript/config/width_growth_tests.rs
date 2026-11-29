@@ -4,6 +4,7 @@ use super::super::growth_tests::{assert_linear, numbered};
 use super::super::tests::dir_with;
 use super::formatter_width;
 use super::tests::BIOME_READS;
+use crate::directories::Directories;
 use crate::testing::scratch::Scratch;
 use crate::testing::timing::{assert_bounded, cpu_ms, ratio};
 
@@ -23,7 +24,8 @@ fn assert_grows_within(
             let root = build(size);
             let target = root.join("x.ts");
             let mut columns = 0;
-            let ms = cpu_ms(|| columns = formatter_width(&target).columns());
+            let ms =
+                cpu_ms(|| columns = formatter_width(&target, &Directories::default()).columns());
             assert_eq!(columns, expected, "size {size}");
             ms
         },
@@ -103,7 +105,7 @@ fn biome_width_chain_budget() {
             let target = head.join("x.ts");
             BIOME_READS.with(|reads| reads.set(0));
             let mut width = None;
-            let ms = cpu_ms(|| width = Some(formatter_width(&target)));
+            let ms = cpu_ms(|| width = Some(formatter_width(&target, &Directories::default())));
             let width = width.unwrap();
             assert_eq!(
                 (width.columns(), width.unread),
@@ -128,7 +130,7 @@ fn self_referencing_override_options_leave_the_config_unread() {
         ),
     ]);
 
-    let width = formatter_width(&root.join("x.ts"));
+    let width = formatter_width(&root.join("x.ts"), &Directories::default());
     assert_eq!(width.columns(), 80);
     assert_eq!(width.unread, [root.join("prettier.config.js")]);
 }
@@ -161,7 +163,7 @@ fn prettier_overrides_with_doubled_spread_options_stay_linear() {
             ]
         },
         |file| {
-            formatter_width(file);
+            formatter_width(file, &Directories::default());
         },
     );
 }
@@ -187,7 +189,7 @@ fn reading_every_key_of_many_one_key_spreads_stays_linear() {
             ]
         },
         |file| {
-            formatter_width(file);
+            formatter_width(file, &Directories::default());
         },
     );
 }
@@ -218,7 +220,7 @@ fn one_key_spreads_after_a_doubled_spread_chain_stay_linear() {
             ]
         },
         |file| {
-            formatter_width(file);
+            formatter_width(file, &Directories::default());
         },
     );
 }
@@ -243,7 +245,7 @@ fn matching_overrides_with_distinct_options_stay_linear() {
             ]
         },
         |file| {
-            let width = formatter_width(file);
+            let width = formatter_width(file, &Directories::default());
             assert_eq!((width.columns(), width.unread.len()), (95, 0));
         },
     );

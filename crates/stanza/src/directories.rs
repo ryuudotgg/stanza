@@ -1,8 +1,7 @@
-use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, FileType};
 use std::io;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::os::{effective_access, realpath};
 use crate::paths::{basename, dirname, join};
@@ -10,8 +9,8 @@ use crate::paths::{basename, dirname, join};
 struct Listing {
     kinds: HashMap<String, Option<FileType>>,
     typed: bool,
-    folded: OnceCell<HashSet<String>>,
-    searchable: OnceCell<bool>,
+    folded: OnceLock<HashSet<String>>,
+    searchable: OnceLock<bool>,
 }
 
 impl Listing {
@@ -34,11 +33,18 @@ struct Unlisted {
 }
 
 #[derive(Default)]
-struct Directories {
+struct Cached {
     real: HashMap<String, String>,
-    listings: HashMap<String, Option<Rc<Listing>>>,
+    listings: HashMap<String, Option<Arc<Listing>>>,
     unlisted: HashMap<String, Option<Unlisted>>,
     existence: HashMap<String, HashMap<&'static str, bool>>,
+}
+
+#[derive(Default)]
+pub struct Directories {
+    cached: Mutex<Cached>,
+    #[cfg(test)]
+    reads: Mutex<Vec<String>>,
 }
 
 enum Entry {
@@ -50,44 +56,177 @@ enum Entry {
 const ENTRY_BYTES: u64 = 32;
 const ENTRIES_PER_LOOKUP: u64 = 16;
 
-thread_local! {
-    static DIRECTORIES: RefCell<Directories> = RefCell::default();
-}
-
-pub fn real_directory(dir: &str) -> io::Result<String> {
-    if let Some(cached) = DIRECTORIES.with_borrow(|directories| directories.real.get(dir).cloned())
-    {
-        return Ok(cached);
+impl Directories {
+    fn cached(&self) -> MutexGuard<'_, Cached> {
+        self.cached.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    let parent = dirname(dir);
-    let real = if parent != dir && listed_directory(parent, basename(dir)) {
-        join(&real_directory(parent)?, basename(dir))
-    } else if fs::metadata(dir).is_ok() {
-        realpath(dir)?
-    } else if parent == dir {
-        dir.to_owned()
-    } else {
-        join(&real_directory(parent)?, basename(dir))
-    };
+    pub fn real_directory(&self, dir: &str) -> io::Result<String> {
+        let cached = self.cached().real.get(dir).cloned();
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
 
-    DIRECTORIES.with_borrow_mut(|directories| {
-        directories.real.insert(dir.to_owned(), real.clone());
-        directories.real.insert(real.clone(), real.clone());
-    });
+        let parent = dirname(dir);
+        let real = if parent != dir && self.listed_directory(parent, basename(dir)) {
+            join(&self.real_directory(parent)?, basename(dir))
+        } else if fs::metadata(dir).is_ok() {
+            realpath(dir)?
+        } else if parent == dir {
+            dir.to_owned()
+        } else {
+            join(&self.real_directory(parent)?, basename(dir))
+        };
 
-    Ok(real)
+        let mut cached = self.cached();
+        let real = cached.real.entry(dir.to_owned()).or_insert(real).clone();
+
+        cached
+            .real
+            .entry(real.clone())
+            .or_insert_with(|| real.clone());
+        Ok(real)
+    }
+
+    fn listing(&self, dir: &str, typed: bool) -> Option<Arc<Listing>> {
+        let serves = |cached: &Option<Arc<Listing>>| {
+            cached
+                .as_ref()
+                .is_none_or(|listing| listing.typed || !typed)
+        };
+
+        let cached = self.cached().listings.get(dir).cloned();
+        if let Some(cached) = cached
+            && serves(&cached)
+        {
+            return cached;
+        }
+
+        #[cfg(test)]
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(dir.to_owned());
+
+        let listing = read_listing(dir, typed);
+        let mut cached = self.cached();
+        match cached.listings.get(dir) {
+            Some(published) if serves(published) => published.clone(),
+            _ => {
+                cached.listings.insert(dir.to_owned(), listing.clone());
+                listing
+            }
+        }
+    }
+
+    fn listing_due(&self, dir: &str) -> bool {
+        let known = {
+            let mut cached = self.cached();
+            if cached.listings.contains_key(dir) {
+                return true;
+            }
+
+            cached.unlisted.get_mut(dir).map(asked)
+        };
+
+        if let Some(due) = known {
+            return due;
+        }
+
+        let surveyed = survey(dir);
+        let mut cached = self.cached();
+        if cached.listings.contains_key(dir) {
+            return true;
+        }
+
+        asked(cached.unlisted.entry(dir.to_owned()).or_insert(surveyed))
+    }
+
+    // A listing spells a name that is not UTF-8 with U+FFFD, a spelling no lookup can find.
+    fn by_name(&self, dir: &str, name: &str) -> Option<Entry> {
+        if name.contains(char::REPLACEMENT_CHARACTER) || self.listing_due(dir) {
+            None
+        } else {
+            lookup(dir, name)
+        }
+    }
+
+    pub fn holds(&self, dir: &str, name: &'static str) -> bool {
+        let cached = self
+            .cached()
+            .existence
+            .get(dir)
+            .and_then(|names| names.get(name))
+            .copied();
+
+        if let Some(cached) = cached {
+            return cached;
+        }
+
+        let folded = name.to_lowercase();
+        let spelled = match self.by_name(dir, name) {
+            Some(Entry::Absent) => false,
+            Some(Entry::Stored(stored)) if stored.to_lowercase() == folded => true,
+            _ => self
+                .listing(dir, false)
+                .is_none_or(|listing| listing.folded().contains(&folded)),
+        };
+
+        let exists = spelled && fs::metadata(join(dir, name)).is_ok();
+        let mut cached = self.cached();
+        match cached.existence.get_mut(dir) {
+            Some(names) => *names.entry(name).or_insert(exists),
+            None => {
+                cached
+                    .existence
+                    .insert(dir.to_owned(), HashMap::from([(name, exists)]));
+                exists
+            }
+        }
+    }
+
+    // Only a listing already taken: calling listing() here would read_dir every ancestor up to the root.
+    fn listed_directory(&self, parent: &str, name: &str) -> bool {
+        self.cached()
+            .listings
+            .get(parent)
+            .and_then(Option::as_ref)
+            .and_then(|listing| *listing.kinds.get(name)?)
+            .is_some_and(|kind| kind.is_dir())
+    }
+
+    pub fn listed(&self, dir: &str, name: &str) -> bool {
+        match self.by_name(dir, name) {
+            Some(Entry::Absent) => false,
+            Some(Entry::Stored(stored)) => stored == name,
+            None => self
+                .listing(dir, false)
+                .is_some_and(|listing| listing.kinds.contains_key(name)),
+        }
+    }
+
+    // A symlink in dir would let lstat's expansion pass PATH_MAX where this length check cannot see it.
+    pub fn listed_file(&self, dir: &str, name: &str) -> Option<bool> {
+        if !self.listing_due(dir) {
+            return None;
+        }
+
+        let listing = self.listing(dir, true)?;
+        let kind = (*listing.kinds.get(name)?)?;
+        let fits = dir.len() + 1 + name.len() < libc::PATH_MAX as usize;
+        let unlinked = self.real_directory(dir).is_ok_and(|real| real == dir);
+        (fits && unlinked && listing.searchable(dir)).then(|| kind.is_file())
+    }
 }
 
-#[cfg(test)]
-thread_local! {
-    static READS: RefCell<Vec<String>> = RefCell::default();
+fn asked(unlisted: &mut Option<Unlisted>) -> bool {
+    unlisted.as_mut().is_none_or(|unlisted| {
+        unlisted.asked += 1;
+        unlisted.asked * ENTRIES_PER_LOOKUP >= unlisted.entries
+    })
 }
 
-fn read_listing(dir: &str, typed: bool) -> Option<Rc<Listing>> {
-    #[cfg(test)]
-    READS.with_borrow_mut(|reads| reads.push(dir.to_owned()));
-
+fn read_listing(dir: &str, typed: bool) -> Option<Arc<Listing>> {
     let entries = fs::read_dir(dir).ok()?;
     let mut kinds = HashMap::new();
     for entry in entries {
@@ -103,51 +242,12 @@ fn read_listing(dir: &str, typed: bool) -> Option<Rc<Listing>> {
         }
     }
 
-    Some(Rc::new(Listing {
+    Some(Arc::new(Listing {
         kinds,
         typed,
-        folded: OnceCell::new(),
-        searchable: OnceCell::new(),
+        folded: OnceLock::new(),
+        searchable: OnceLock::new(),
     }))
-}
-
-fn listing(dir: &str, typed: bool) -> Option<Rc<Listing>> {
-    let cached = DIRECTORIES.with_borrow(|directories| directories.listings.get(dir).cloned());
-    if let Some(cached) = cached
-        && cached
-            .as_ref()
-            .is_none_or(|listing| listing.typed || !typed)
-    {
-        return cached;
-    }
-
-    let listing = read_listing(dir, typed);
-    DIRECTORIES.with_borrow_mut(|directories| {
-        directories.listings.insert(dir.to_owned(), listing.clone());
-    });
-
-    listing
-}
-
-fn listing_due(dir: &str) -> bool {
-    DIRECTORIES.with_borrow_mut(|directories| {
-        if directories.listings.contains_key(dir) {
-            return true;
-        }
-
-        let unlisted = match directories.unlisted.get_mut(dir) {
-            Some(unlisted) => unlisted,
-            None => directories
-                .unlisted
-                .entry(dir.to_owned())
-                .or_insert_with(|| survey(dir)),
-        };
-
-        unlisted.as_mut().is_none_or(|unlisted| {
-            unlisted.asked += 1;
-            unlisted.asked * ENTRIES_PER_LOOKUP >= unlisted.entries
-        })
-    })
 }
 
 // A folder that fits one block lists in a single read, cheaper than any lookup.
@@ -203,15 +303,6 @@ fn answers_by_name(folder: &fs::File) -> bool {
         ]
         .contains(&(stats.f_type as u32))
     })
-}
-
-// A listing spells a name that is not UTF-8 with U+FFFD, a spelling no lookup can find.
-fn by_name(dir: &str, name: &str) -> Option<Entry> {
-    if name.contains(char::REPLACEMENT_CHARACTER) || listing_due(dir) {
-        None
-    } else {
-        lookup(dir, name)
-    }
 }
 
 fn absent(error: &io::Error) -> Option<Entry> {
@@ -296,73 +387,6 @@ fn lookup(dir: &str, name: &str) -> Option<Entry> {
     exact.then(|| Entry::Stored(name.to_owned()))
 }
 
-pub fn holds(dir: &str, name: &'static str) -> bool {
-    if let Some(cached) = DIRECTORIES.with_borrow(|directories| {
-        directories
-            .existence
-            .get(dir)
-            .and_then(|names| names.get(name))
-            .copied()
-    }) {
-        return cached;
-    }
-
-    let folded = name.to_lowercase();
-    let spelled = match by_name(dir, name) {
-        Some(Entry::Absent) => false,
-        Some(Entry::Stored(stored)) if stored.to_lowercase() == folded => true,
-        _ => listing(dir, false).is_none_or(|listing| listing.folded().contains(&folded)),
-    };
-
-    let exists = spelled && fs::metadata(join(dir, name)).is_ok();
-
-    DIRECTORIES.with_borrow_mut(|directories| match directories.existence.get_mut(dir) {
-        Some(names) => {
-            names.insert(name, exists);
-        }
-        None => {
-            directories
-                .existence
-                .insert(dir.to_owned(), HashMap::from([(name, exists)]));
-        }
-    });
-
-    exists
-}
-
-// Only a listing already taken: calling listing() here would read_dir every ancestor up to the root.
-fn listed_directory(parent: &str, name: &str) -> bool {
-    DIRECTORIES.with_borrow(|directories| {
-        directories
-            .listings
-            .get(parent)
-            .and_then(Option::as_ref)
-            .and_then(|listing| *listing.kinds.get(name)?)
-            .is_some_and(|kind| kind.is_dir())
-    })
-}
-
-pub fn listed(dir: &str, name: &str) -> bool {
-    match by_name(dir, name) {
-        Some(Entry::Absent) => false,
-        Some(Entry::Stored(stored)) => stored == name,
-        None => listing(dir, false).is_some_and(|listing| listing.kinds.contains_key(name)),
-    }
-}
-
-// A symlink in dir would let lstat's expansion pass PATH_MAX where this length check cannot see it.
-pub fn listed_file(dir: &str, name: &str) -> Option<bool> {
-    if !listing_due(dir) {
-        return None;
-    }
-
-    let listing = listing(dir, true)?;
-    let kind = (*listing.kinds.get(name)?)?;
-    let fits = dir.len() + 1 + name.len() < libc::PATH_MAX as usize;
-    let unlinked = real_directory(dir).is_ok_and(|real| real == dir);
-    (fits && unlinked && listing.searchable(dir)).then(|| kind.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,9 +413,10 @@ mod tests {
             dirs.extend(["real", "real/sub", "REAL/SUB/deep"]);
         }
 
+        let directories = Directories::default();
         for dir in [root.as_str()].into_iter().chain(dirs.iter().copied()) {
             let path = join(&root, dir);
-            let _ = listed_file(&path, "a.ts");
+            let _ = directories.listed_file(&path, "a.ts");
         }
 
         for dir in dirs {
@@ -400,7 +425,11 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            assert_eq!(real_directory(&path).unwrap(), expected, "{dir}");
+            assert_eq!(
+                directories.real_directory(&path).unwrap(),
+                expected,
+                "{dir}"
+            );
         }
     }
 
@@ -412,8 +441,12 @@ mod tests {
         fs::write(join(&root, "real/a.ts"), "").unwrap();
         std::os::unix::fs::symlink(join(&root, "real"), join(&root, "link")).unwrap();
 
-        assert_eq!(listed_file(&join(&root, "real"), "a.ts"), Some(true));
-        assert_eq!(listed_file(&join(&root, "link"), "a.ts"), None);
+        let directories = Directories::default();
+        assert_eq!(
+            directories.listed_file(&join(&root, "real"), "a.ts"),
+            Some(true)
+        );
+        assert_eq!(directories.listed_file(&join(&root, "link"), "a.ts"), None);
     }
 
     fn fill(dir: &str, count: usize) {
@@ -422,8 +455,9 @@ mod tests {
         }
     }
 
-    fn reads_of(dir: &str) -> usize {
-        READS.with_borrow(|reads| reads.iter().filter(|read| *read == dir).count())
+    fn reads_of(directories: &Directories, dir: &str) -> usize {
+        let reads = directories.reads.lock().unwrap();
+        reads.iter().filter(|read| *read == dir).count()
     }
 
     fn folds_case(dir: &str) -> bool {
@@ -434,14 +468,14 @@ mod tests {
         folds
     }
 
-    fn assert_unlisted(dir: &str) {
+    fn assert_unlisted(directories: &Directories, dir: &str) {
         let lookups_defer = cfg!(not(target_os = "macos")) && folds_case(dir);
         if survey(dir).is_none() || lookups_defer {
             eprintln!("{dir} answers found names from a listing here, so its reads go unchecked");
             return;
         }
 
-        assert_eq!(reads_of(dir), 0);
+        assert_eq!(reads_of(directories, dir), 0);
     }
 
     #[test]
@@ -450,6 +484,7 @@ mod tests {
 
         let scratch = Scratch::new("few-names");
         let root = scratch.path().to_owned();
+        let directories = Directories::default();
         fill(&root, 50_000);
         fs::write(join(&root, "one.ts"), "").unwrap();
 
@@ -462,38 +497,40 @@ mod tests {
             .chain(&[".editorconfig", ".git", ".hg"]);
 
         for name in probed {
-            assert!(!holds(&root, name), "{name}");
+            assert!(!directories.holds(&root, name), "{name}");
         }
 
-        assert!(listed(&root, "one.ts"));
-        assert_ne!(listed_file(&root, "one.ts"), Some(false));
-        assert_unlisted(&root);
+        assert!(directories.listed(&root, "one.ts"));
+        assert_ne!(directories.listed_file(&root, "one.ts"), Some(false));
+        assert_unlisted(&directories, &root);
     }
 
     #[test]
     fn many_names_list_the_directory_once() {
         let scratch = Scratch::new("many-names");
         let root = scratch.path().to_owned();
+        let directories = Directories::default();
         for index in 0..64 {
             fs::write(join(&root, &format!("f{index}.ts")), "").unwrap();
         }
 
         let names: Vec<String> = (0..64).map(|index| format!("f{index}.ts")).collect();
         for name in &names {
-            assert_ne!(listed_file(&root, name), Some(false), "{name}");
+            assert_ne!(directories.listed_file(&root, name), Some(false), "{name}");
         }
 
         for name in &names {
-            assert!(listed(&root, name), "{name}");
+            assert!(directories.listed(&root, name), "{name}");
         }
 
-        assert_eq!(reads_of(&root), 1);
+        assert_eq!(reads_of(&directories, &root), 1);
     }
 
     #[test]
     fn names_answered_without_a_listing_match_the_entries() {
         let scratch = Scratch::new("by-name");
         let root = scratch.path().to_owned();
+        let directories = Directories::default();
         fill(&root, 2_000);
         let nfd = "cafe\u{301}.ts";
         let nfc = "caf\u{e9}.ts";
@@ -511,7 +548,7 @@ mod tests {
 
         let check_listed = |name: &str| {
             let expected = entries.iter().any(|entry| entry == name);
-            assert_eq!(listed(&root, name), expected, "{name}");
+            assert_eq!(directories.listed(&root, name), expected, "{name}");
         };
 
         let check_holds = |name: &'static str| {
@@ -519,7 +556,7 @@ mod tests {
                 .iter()
                 .any(|entry| entry.to_lowercase() == name.to_lowercase())
                 && fs::metadata(join(&root, name)).is_ok();
-            assert_eq!(holds(&root, name), expected, "{name}");
+            assert_eq!(directories.holds(&root, name), expected, "{name}");
         };
 
         for name in [
@@ -534,7 +571,7 @@ mod tests {
 
         check_listed(nfd);
         check_listed(nfc);
-        assert_unlisted(&root);
+        assert_unlisted(&directories, &root);
     }
 
     #[test]
@@ -548,10 +585,14 @@ mod tests {
         for (mode, expected) in [(0o444, (true, false)), (0o111, (false, true))] {
             let scratch = Scratch::new(&format!("mode-{mode:o}"));
             let root = scratch.path().to_owned();
+            let directories = Directories::default();
             fill(&root, 2_000);
             fs::write(join(&root, "package.json"), "{}").unwrap();
             fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
-            let answers = (listed(&root, "package.json"), holds(&root, "package.json"));
+            let answers = (
+                directories.listed(&root, "package.json"),
+                directories.holds(&root, "package.json"),
+            );
             assert_eq!(answers, expected, "{mode:o}");
         }
     }
@@ -565,10 +606,11 @@ mod tests {
 
         let scratch = Scratch::new("lossy-name");
         let root = scratch.path().to_owned();
+        let directories = Directories::default();
         let lossy = PathBuf::from(&root).join(OsStr::from_bytes(b"bad\xff.ts"));
         fs::write(lossy, "").unwrap();
 
-        assert_eq!(listed_file(&root, "bad\u{fffd}.ts"), None);
+        assert_eq!(directories.listed_file(&root, "bad\u{fffd}.ts"), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -580,11 +622,12 @@ mod tests {
 
         let scratch = Scratch::new("lossy-large");
         let root = scratch.path().to_owned();
+        let directories = Directories::default();
         fill(&root, 2_000);
         let lossy = PathBuf::from(&root).join(OsStr::from_bytes(b"bad\xff.ts"));
         fs::write(lossy, "").unwrap();
 
-        assert!(listed(&root, "bad\u{fffd}.ts"));
-        assert!(!listed(&root, "good\u{fffd}.ts"));
+        assert!(directories.listed(&root, "bad\u{fffd}.ts"));
+        assert!(!directories.listed(&root, "good\u{fffd}.ts"));
     }
 }

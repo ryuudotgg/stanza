@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -5,38 +6,195 @@ use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use super::changed::PreparedListing;
 use super::discovery::{self, Discovered, has_git_marker};
 use super::index::{IndexCopy, PrivateIndex, RootIndex};
+use crate::directories::Directories;
 use crate::failure::{GitFailure, GitReply, GitResult};
 use crate::os::access;
 use crate::paths::{join, resolve};
 use crate::signals;
 
-static HAS_GIT: LazyLock<bool> = LazyLock::new(|| {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-
-    std::env::split_paths(&path)
+fn searches_to_git(path: &OsStr) -> bool {
+    std::env::split_paths(path)
         .filter_map(|dir| dir.join("git").into_os_string().into_string().ok())
         .any(|candidate| {
             fs::metadata(&candidate).is_ok_and(|meta| meta.is_file())
                 && access(&candidate, libc::X_OK).is_ok()
         })
-});
+}
 
 pub const GIT_MISSING: &str =
     "git not found on PATH, file selection fell back to the directory walk";
 
-pub fn has_git() -> bool {
-    *HAS_GIT
+pub struct Git {
+    start: Option<PathBuf>,
+    variables: Vec<(OsString, OsString)>,
+    environment: InheritedEnvironment,
+    replays: bool,
+    found: OnceCell<bool>,
+    pinned: OnceCell<Pinned>,
+}
+
+impl Git {
+    pub fn start() -> Self {
+        Self::captured(std::env::current_dir().ok(), std::env::vars_os(), false)
+    }
+
+    #[cfg(test)]
+    pub fn at(
+        start: Option<PathBuf>,
+        variables: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Self {
+        Self::captured(start, variables, true)
+    }
+
+    fn captured(
+        start: Option<PathBuf>,
+        variables: impl IntoIterator<Item = (OsString, OsString)>,
+        replays: bool,
+    ) -> Self {
+        let mut kept = Vec::new();
+        let environment =
+            InheritedEnvironment::of(variables.into_iter().inspect(|(name, value)| {
+                if repository_variables()
+                    .chain(["PATH"])
+                    .any(|kept| name == kept)
+                {
+                    kept.push((name.clone(), value.clone()));
+                }
+            }));
+
+        Git {
+            start,
+            variables: kept,
+            environment,
+            replays,
+            found: OnceCell::new(),
+            pinned: OnceCell::new(),
+        }
+    }
+
+    fn var(&self, name: &str) -> Option<OsString> {
+        self.variables
+            .iter()
+            .find(|(kept, _)| kept == name)
+            .map(|(_, value)| value.clone())
+    }
+
+    pub fn has_git(&self) -> bool {
+        *self
+            .found
+            .get_or_init(|| self.var("PATH").is_some_and(|path| searches_to_git(&path)))
+    }
+
+    // git -C <dir> reads relative repository variables against <dir>, and with GIT_DIR set and no GIT_WORK_TREE takes <dir> as the work tree, so every call would judge files against a different root.
+    fn pinned(&self) -> &Pinned {
+        self.pinned.get_or_init(|| match &self.start {
+            Some(start) => pinned_repository(
+                start,
+                |name| self.var(name),
+                |pinned| self.toplevel(start, pinned),
+            ),
+            None => Vec::new(),
+        })
+    }
+
+    // A session read from this process leaves its children's environment alone: any override makes std copy the whole environment for every spawn.
+    fn repository_command(&self) -> Command {
+        let mut command = Command::new("git");
+        for name in repository_variables().filter(|_| self.replays) {
+            match self.var(name) {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+
+        command
+    }
+
+    fn toplevel(&self, start: &Path, pinned: &Pinned) -> Option<OsString> {
+        let mut command = self.repository_command();
+        command
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(start)
+            .envs(pinned.iter().map(|(name, value)| (*name, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let child = signals::spawn_unblocked(|| command.spawn()).ok()?;
+        let output = child.wait_with_output().ok()?;
+        let root = output.stdout.strip_suffix(b"\n")?;
+        (output.status.success() && !root.is_empty()).then(|| OsString::from_vec(root.to_vec()))
+    }
+
+    fn command(&self, cwd: &str, args: &[&str], env: &GitEnv) -> Command {
+        let mut command = self.repository_command();
+        command
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .envs(self.pinned().iter().map(|(name, value)| (*name, value)));
+
+        match env {
+            GitEnv::Inherited => {}
+            GitEnv::CLocale => {
+                command.env("LC_ALL", "C");
+            }
+            GitEnv::DefaultEmail => {
+                // With no configured email, git var -l derives one from a dotless hostname through a DNS lookup that stalls until the resolver times out.
+                command.env("EMAIL", "stanza@localhost");
+            }
+            GitEnv::NoDiffOpts => {
+                command.env_remove("GIT_DIFF_OPTS");
+            }
+            GitEnv::WorktreeDiff(index) => {
+                // git diff runs status in each submodule with GIT_INDEX_FILE unset, and only this keeps that status from refreshing the submodule's index.
+                command
+                    .env_remove("GIT_DIFF_OPTS")
+                    .env("GIT_OPTIONAL_LOCKS", "0");
+
+                if let Some(index) = index {
+                    command.env("GIT_INDEX_FILE", &index.path);
+                }
+            }
+        }
+
+        command
+    }
+
+    // Apple targets create pipes before marking them close on exec, so a spawn from another thread could inherit one; git children start only from the selecting thread.
+    fn spawn(&self, cwd: &str, args: &[&str], env: &GitEnv, stdin: Stdio) -> io::Result<Child> {
+        let mut command = self.command(cwd, args, env);
+        command
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        signals::spawn_unblocked(|| command.spawn())
+    }
+
+    fn wave(&self, calls: &[GitCall]) -> Vec<io::Result<Output>> {
+        let mut pending = calls
+            .iter()
+            .map(|call| self.spawn(&call.cwd, &call.argv(), &call.env, Stdio::null()));
+
+        let mut live: VecDeque<_> = pending.by_ref().take(WAVE_WIDTH).collect();
+        let mut outputs = Vec::with_capacity(calls.len());
+        while let Some(child) = live.pop_front() {
+            outputs.push(child.and_then(Child::wait_with_output));
+            live.extend(pending.next());
+        }
+
+        outputs
+    }
 }
 
 #[cfg(test)]
@@ -156,21 +314,16 @@ pub(super) enum GitEnv {
 
 type Pinned = Vec<(&'static str, OsString)>;
 
-// git -C <dir> reads relative repository variables against <dir>, and with GIT_DIR set and no GIT_WORK_TREE takes <dir> as the work tree, so every call would judge files against a different root.
-static PINNED_REPOSITORY: LazyLock<Pinned> = LazyLock::new(|| {
-    let Ok(cwd) = std::env::current_dir() else {
-        return Vec::new();
-    };
-
-    pinned_repository(&cwd, |name| std::env::var_os(name), toplevel)
-});
-
 const START_RELATIVE: [&str; 4] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
 ];
+
+fn repository_variables() -> impl Iterator<Item = &'static str> {
+    START_RELATIVE.into_iter().chain(["GIT_INDEX_FILE"])
+}
 
 fn pinned_repository(
     cwd: &Path,
@@ -205,67 +358,6 @@ fn pinned_repository(
     }
 
     pinned
-}
-
-fn toplevel(pinned: &Pinned) -> Option<OsString> {
-    let mut command = Command::new("git");
-    command
-        .args(["rev-parse", "--show-toplevel"])
-        .envs(pinned.iter().map(|(name, value)| (*name, value)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let child = signals::spawn_unblocked(|| command.spawn()).ok()?;
-    let output = child.wait_with_output().ok()?;
-    let root = output.stdout.strip_suffix(b"\n")?;
-    (output.status.success() && !root.is_empty()).then(|| OsString::from_vec(root.to_vec()))
-}
-
-fn git_command(cwd: &str, args: &[&str], env: &GitEnv) -> Command {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .envs(PINNED_REPOSITORY.iter().map(|(name, value)| (*name, value)));
-
-    match env {
-        GitEnv::Inherited => {}
-        GitEnv::CLocale => {
-            command.env("LC_ALL", "C");
-        }
-        GitEnv::DefaultEmail => {
-            // With no configured email, git var -l derives one from a dotless hostname through a DNS lookup that stalls until the resolver times out.
-            command.env("EMAIL", "stanza@localhost");
-        }
-        GitEnv::NoDiffOpts => {
-            command.env_remove("GIT_DIFF_OPTS");
-        }
-        GitEnv::WorktreeDiff(index) => {
-            // git diff runs status in each submodule with GIT_INDEX_FILE unset, and only this keeps that status from refreshing the submodule's index.
-            command
-                .env_remove("GIT_DIFF_OPTS")
-                .env("GIT_OPTIONAL_LOCKS", "0");
-
-            if let Some(index) = index {
-                command.env("GIT_INDEX_FILE", &index.path);
-            }
-        }
-    }
-
-    command
-}
-
-// Apple targets create pipes before marking them close on exec, so a spawn from another thread could inherit one; git children start only from the selecting thread.
-fn spawn_git(cwd: &str, args: &[&str], env: &GitEnv, stdin: Stdio) -> io::Result<Child> {
-    let mut command = git_command(cwd, args, env);
-    command
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    signals::spawn_unblocked(|| command.spawn())
 }
 
 fn git_failure(dir: &str, args: &[&str], result: GitResult) -> GitFailure {
@@ -306,12 +398,6 @@ fn finished(
     }))
 }
 
-pub(super) fn git_succeeds(cwd: &str, args: &[&str]) -> bool {
-    spawn_git(cwd, args, &GitEnv::Inherited, Stdio::null())
-        .and_then(Child::wait_with_output)
-        .is_ok_and(|output| output.status.success())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GitCall {
     pub(super) cwd: String,
@@ -326,21 +412,6 @@ impl GitCall {
 }
 
 const WAVE_WIDTH: usize = 16;
-
-fn spawn_wave(calls: &[GitCall]) -> Vec<io::Result<Output>> {
-    let mut pending = calls
-        .iter()
-        .map(|call| spawn_git(&call.cwd, &call.argv(), &call.env, Stdio::null()));
-
-    let mut live: VecDeque<_> = pending.by_ref().take(WAVE_WIDTH).collect();
-    let mut outputs = Vec::with_capacity(calls.len());
-    while let Some(child) = live.pop_front() {
-        outputs.push(child.and_then(Child::wait_with_output));
-        live.extend(pending.next());
-    }
-
-    outputs
-}
 
 // Keys are filtered in listed_submodule_paths, not by --get-regexp, whose `.` matches no byte outside UTF-8 under a UTF-8 locale.
 const SUBMODULE_KEYS: [&str; 5] = ["config", "-z", "--file", ".gitmodules", "--list"];
@@ -506,6 +577,8 @@ pub(super) struct RootState {
 }
 
 pub struct Repositories {
+    git: Rc<Git>,
+    directories: Arc<Directories>,
     pub(super) environment: InheritedEnvironment,
     pub(super) roots: HashMap<String, RootState>,
     located: HashMap<String, Location>,
@@ -515,15 +588,32 @@ pub struct Repositories {
     pub(super) listings: Vec<Rc<PreparedListing>>,
 }
 
+#[cfg(test)]
 impl Default for Repositories {
     fn default() -> Self {
-        Self::in_environment(InheritedEnvironment::of(std::env::vars_os()))
+        Self::new(Rc::new(Git::start()), Arc::default())
     }
 }
 
 impl Repositories {
+    pub fn new(git: Rc<Git>, directories: Arc<Directories>) -> Self {
+        let environment = git.environment;
+        Self::with(git, directories, environment)
+    }
+
+    #[cfg(test)]
     pub(super) fn in_environment(environment: InheritedEnvironment) -> Self {
+        Self::with(Rc::new(Git::start()), Arc::default(), environment)
+    }
+
+    fn with(
+        git: Rc<Git>,
+        directories: Arc<Directories>,
+        environment: InheritedEnvironment,
+    ) -> Self {
         Repositories {
+            git,
+            directories,
             environment,
             roots: HashMap::new(),
             located: HashMap::new(),
@@ -532,6 +622,21 @@ impl Repositories {
             prefetched: HashMap::new(),
             listings: Vec::new(),
         }
+    }
+
+    pub fn has_git(&self) -> bool {
+        self.git.has_git()
+    }
+
+    pub(super) fn directories(&self) -> Arc<Directories> {
+        self.directories.clone()
+    }
+
+    pub(super) fn git_succeeds(&self, cwd: &str, args: &[&str]) -> bool {
+        self.git
+            .spawn(cwd, args, &GitEnv::Inherited, Stdio::null())
+            .and_then(Child::wait_with_output)
+            .is_ok_and(|output| output.status.success())
     }
 
     pub(super) fn root_mut(&mut self, root: &str) -> &mut RootState {
@@ -567,7 +672,7 @@ impl Repositories {
             Stdio::null()
         };
 
-        let output = spawn_git(cwd, args, env, piped).and_then(|mut child| {
+        let output = self.git.spawn(cwd, args, env, piped).and_then(|mut child| {
             let writer = stdin
                 .zip(child.stdin.take())
                 .map(|(bytes, pipe)| start_writer(pipe, bytes.to_vec()));
@@ -598,7 +703,9 @@ impl Repositories {
         stdin: &[u8],
         read: impl FnOnce(&mut BufReader<ChildStdout>) -> io::Result<Result<T, GitReply>>,
     ) -> Result<Result<T, GitReply>, GitFailure> {
-        let result = spawn_git(cwd, args, &GitEnv::Inherited, Stdio::piped())
+        let result = self
+            .git
+            .spawn(cwd, args, &GitEnv::Inherited, Stdio::piped())
             .and_then(|child| read_child(child, stdin, read));
 
         let (output, parsed) =
@@ -619,7 +726,7 @@ impl Repositories {
     }
 
     fn discover(&mut self, dir: &str) -> Location {
-        if !has_git() {
+        if !self.has_git() {
             return Location::Outside;
         }
 
@@ -656,7 +763,8 @@ impl Repositories {
         }
 
         let allowed = self.environment.walk_allowed;
-        let walked = has_git()
+        let walked = self
+            .has_git()
             .then(|| discovery::walk(dir, unsafe { libc::geteuid() }, allowed))
             .flatten();
 
@@ -682,7 +790,7 @@ impl Repositories {
             return;
         }
 
-        let outputs = spawn_wave(&wave);
+        let outputs = self.git.wave(&wave);
         for (index, (call, output)) in wave.into_iter().zip(outputs).enumerate() {
             if output.is_err() {
                 continue;
@@ -879,6 +987,7 @@ mod tests {
     use crate::failure::OsError;
     use crate::files::discovery::git_dirs;
     use crate::os::realpath;
+    use crate::session::RunSession;
     use crate::testing::scratch::{Scratch, authored_git, git};
 
     #[test]
@@ -1164,7 +1273,8 @@ mod tests {
             .map(|name| call(root.path(), &["check-ref-format", "--normalize", name]))
             .collect();
 
-        let printed: Vec<String> = spawn_wave(&calls)
+        let printed: Vec<String> = Git::start()
+            .wave(&calls)
             .into_iter()
             .map(|output| decoded(&output.unwrap().stdout))
             .collect();
@@ -1188,7 +1298,8 @@ mod tests {
             .map(|name| call(root.path(), &["-c", &alias, "meet", name]))
             .collect();
 
-        let met: Vec<String> = spawn_wave(&calls)
+        let met: Vec<String> = Git::start()
+            .wave(&calls)
             .into_iter()
             .map(|output| decoded(&output.unwrap().stdout))
             .collect();
@@ -1211,7 +1322,7 @@ mod tests {
             .map(|index| call(root.path(), &["-c", &alias, "crowd", &index.to_string()]))
             .collect();
 
-        let outputs = spawn_wave(&calls);
+        let outputs = Git::start().wave(&calls);
         assert_eq!(outputs.len(), calls.len());
         let mut counts = Vec::new();
         for (index, output) in outputs.into_iter().enumerate() {
@@ -1236,7 +1347,7 @@ mod tests {
     #[test]
     fn git_var_never_derives_an_email_from_the_hostname() {
         let call = variables_call("/repo");
-        let command = git_command(&call.cwd, &call.argv(), &call.env);
+        let command = Git::start().command(&call.cwd, &call.argv(), &call.env);
         let email = command
             .get_envs()
             .find(|(key, _)| *key == "EMAIL")
@@ -1314,6 +1425,42 @@ mod tests {
 
         let failed = pinned_repository(cwd, environment(&[("GIT_DIR", ".git")]), |_| None);
         assert!(failed.is_empty());
+    }
+
+    #[test]
+    fn session_git_environment_isolation() {
+        let first = Scratch::new("session-git-first");
+        let second = Scratch::new("session-git-second");
+        for scratch in [&first, &second] {
+            git(scratch.path(), &["init", "-q"]);
+        }
+
+        for scratch in [&first, &second] {
+            let session = RunSession::at(scratch.path(), &[("GIT_DIR", ".git")]);
+            let command = session.git.command("/", &["status"], &GitEnv::Inherited);
+            let pinned = |pinned: &str| {
+                command
+                    .get_envs()
+                    .find_map(|(name, value)| (name == pinned).then_some(value).flatten())
+            };
+
+            let root = realpath(scratch.path()).unwrap();
+            assert_eq!(pinned("GIT_DIR"), Some(OsStr::new(&scratch.join(".git"))));
+            assert_eq!(pinned("GIT_WORK_TREE"), Some(OsStr::new(&root)));
+        }
+
+        let index = |session: &RunSession| {
+            let command = session.git.command("/", &["status"], &GitEnv::Inherited);
+            command
+                .get_envs()
+                .find(|(name, _)| *name == "GIT_INDEX_FILE")
+                .map(|(_, value)| value.map(OsStr::to_owned))
+        };
+
+        let given = RunSession::at(first.path(), &[("GIT_INDEX_FILE", "/elsewhere/index")]);
+        let unset = RunSession::at(first.path(), &[]);
+        assert_eq!(index(&given), Some(Some("/elsewhere/index".into())));
+        assert_eq!(index(&unset), Some(None));
     }
 
     #[test]
