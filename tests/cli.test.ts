@@ -814,28 +814,38 @@ test("--fix --stdin echoes the input when the working directory is gone", () => 
   ]);
 });
 
+const oneSource = "stanza: use only one of --changed, --staged, --stdin or paths";
+
 test("--stdin with --changed, a positional path or no path is a usage error", () => {
-  for (const args of [
-    ["--fix", "--stdin", "x.ts", "--changed"],
-    ["--fix", "--stdin", "x.ts", "y.ts"],
-    ["--fix", "--stdin"],
-  ]) {
+  for (const [args, problem] of [
+    [["--fix", "--stdin", "x.ts", "--changed"], oneSource],
+    [["--fix", "--stdin", "x.ts", "y.ts"], oneSource],
+    [["--fix", "--stdin"], "stanza: --stdin needs a path"],
+  ] as const) {
     const result = run(...args);
-    expect(result.code).toBe(2);
-    expect(result.stdout).toBe("");
+    expect([args, result.code, result.stdout, result.stderr.split("\n")[0]]).toEqual([
+      args,
+      2,
+      "",
+      problem,
+    ]);
   }
 });
 
 test("--staged works only with --check and as the only source", () => {
-  for (const args of [
-    ["--fix", "--staged"],
-    ["--check", "--staged", "--changed"],
-    ["--check", "--staged", "x.ts"],
-    ["--check", "--staged", "--staged"],
-  ]) {
+  for (const [args, problem] of [
+    [["--fix", "--staged"], "stanza: --staged works only with --check"],
+    [["--check", "--staged", "--changed"], oneSource],
+    [["--check", "--staged", "x.ts"], oneSource],
+    [["--check", "--staged", "--staged"], "stanza: --staged given twice"],
+  ] as const) {
     const result = run(...args);
-    expect(result.code).toBe(2);
-    expect(result.stdout).toBe("");
+    expect([args, result.code, result.stdout, result.stderr.split("\n")[0]]).toEqual([
+      args,
+      2,
+      "",
+      problem,
+    ]);
   }
 });
 
