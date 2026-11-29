@@ -50,16 +50,44 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamePattern {
+    Within(&'static str),
+    Ending(&'static str, &'static [&'static str]),
+}
+
+impl NamePattern {
+    pub fn matches(self, name: &str) -> bool {
+        match self {
+            Self::Within(marker) => name.contains(marker),
+            Self::Ending(marker, extensions) => extensions.iter().any(|extension| {
+                name.strip_suffix(extension)
+                    .is_some_and(|stem| stem.ends_with(marker))
+            }),
+        }
+    }
+
+    pub fn globs(self) -> Vec<String> {
+        match self {
+            Self::Within(marker) => vec![format!("*{marker}*")],
+            Self::Ending(marker, extensions) => extensions
+                .iter()
+                .map(|extension| format!("*{marker}{extension}"))
+                .collect(),
+        }
+    }
+}
+
 pub(crate) type Examined<'a, L> = Scan<<L as Language>::Node<'a>, <L as Language>::Body<'a>>;
 
 pub(crate) trait Language: Sized {
     const EXTENSIONS: &'static [&'static str];
     const DIRECTORIES: &'static [&'static str];
+    const DECLARATIONS: &'static [NamePattern];
+    const GENERATED: &'static [NamePattern];
 
     type Node<'a>: Reads;
     type Body<'a>: Copy;
-
-    fn skips_name(name: &str, keep_generated: bool) -> bool;
 
     fn anchor(node: &Self::Node<'_>) -> usize;
 
@@ -175,7 +203,8 @@ type Explanations = Result<Vec<Line>, String>;
 pub struct Entry {
     pub extensions: &'static [&'static str],
     pub directories: &'static [&'static str],
-    pub skips_name: fn(&str, bool) -> bool,
+    pub declarations: &'static [NamePattern],
+    pub generated: &'static [NamePattern],
     width: fn(&str) -> WidthSetting,
     braces: fn(&str) -> BracesSetting,
     format: fn(&str, &str, Mode, &Settings, Option<Changed>) -> FileResult,
@@ -187,12 +216,20 @@ impl Entry {
         Self {
             extensions: L::EXTENSIONS,
             directories: L::DIRECTORIES,
-            skips_name: L::skips_name,
+            declarations: L::DECLARATIONS,
+            generated: L::GENERATED,
             width: L::width,
             braces: L::braces,
             format: crate::engine::process::<L>,
             explain: crate::engine::explain::explain::<L>,
         }
+    }
+
+    pub fn skips_name(&self, name: &str, keep_generated: bool) -> bool {
+        let matched =
+            |patterns: &[NamePattern]| patterns.iter().any(|pattern| pattern.matches(name));
+
+        matched(self.declarations) || (!keep_generated && matched(self.generated))
     }
 
     pub fn width(&self, path: &str) -> WidthSetting {
@@ -251,7 +288,7 @@ pub fn candidacy(relative_path: &str, keep_generated: bool) -> Candidacy {
         return Candidacy::No;
     };
 
-    if (entry.skips_name)(basename(relative_path), keep_generated) {
+    if entry.skips_name(basename(relative_path), keep_generated) {
         Candidacy::No
     } else if prunes(relative_path) {
         Candidacy::InSkippedFolder
@@ -353,13 +390,11 @@ mod tests {
     impl Language for Toy {
         const EXTENSIONS: &'static [&'static str] = &[".toy"];
         const DIRECTORIES: &'static [&'static str] = &[];
+        const DECLARATIONS: &'static [NamePattern] = &[];
+        const GENERATED: &'static [NamePattern] = &[];
 
         type Node<'a> = Call;
         type Body<'a> = NoBody;
-
-        fn skips_name(_: &str, _: bool) -> bool {
-            false
-        }
 
         fn anchor(_: &Call) -> usize {
             unreachable!("only hunk scoping reads anchors")
