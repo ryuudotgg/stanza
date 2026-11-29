@@ -14,6 +14,7 @@ use crate::files::EmptyReason;
 use crate::format::{Findings, Formatted};
 use crate::pool::{SPAWNED, STACK_LADDER};
 use crate::step::Unread;
+use crate::testing::docs::{PANIC, PATH, at_page_origin, output_fence};
 use crate::testing::scratch::{Scratch, git};
 
 #[derive(Clone, Default)]
@@ -258,6 +259,13 @@ fn finished_with(pool_warning: Option<&str>) -> (String, String, i32) {
         Some(Box::new(move || vec![generated])),
     );
     (stdout.take_text(), stderr.take_text(), code)
+}
+
+pub(crate) fn printed(formatted: &Formatted, pool_warning: Option<String>) -> (String, String) {
+    let (mut io, stdout, stderr) = test_io();
+    let args = parse_arguments(&["--fix".into(), PATH.into()]).unwrap();
+    finish_files(&args, &mut io, formatted, &[], pool_warning, None);
+    (stdout.take_text(), stderr.take_text())
 }
 
 #[test]
@@ -641,6 +649,30 @@ fn a_panic_that_escapes_the_run_is_one_line() {
             2
         )
     );
+}
+
+#[test]
+fn fault_docs_internal_error_outside_a_file() {
+    let line = line!() + 1;
+    let index = || -> io::Result<Vec<u8>> { panic!("{PANIC}") };
+    let (_, stderr, _) = ran(&["--check", "--stdin", PATH], |io| {
+        io.stdin = Box::new(index)
+    });
+    assert_eq!(
+        at_page_origin(&stderr, file!(), line),
+        output_fence("Internal Error Outside a File")
+    );
+}
+
+#[test]
+fn fault_docs_unwritable_output() {
+    let stderr = Captured::default();
+    let generated = format!("// @generated\n{BRACED}");
+    run_cli(
+        writing(&generated, Box::new(Full), Box::new(stderr.clone())),
+        &["--fix", "--stdin", PATH],
+    );
+    assert_eq!(stderr.take_text(), output_fence("Unwritable Output"));
 }
 
 const BRACED: &str = "if (a) {\n  b();\n}\nc();\n";

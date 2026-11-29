@@ -363,20 +363,17 @@ fn write_file(path: &str, text: &str, read: &str) -> io::Result<Written> {
     write_in_place(&real, text, read)
 }
 
-fn unwritten(written: io::Result<Written>) -> Option<String> {
-    match written {
-        Ok(Written::Fixed) => None,
-        Ok(Written::Changed) => Some(CHANGED.to_owned()),
-        Ok(Written::Truncated(error)) => Some(format!(
+fn unwritten(written: io::Result<Written>) -> Option<Finding> {
+    let message = match written {
+        Ok(Written::Fixed) => return None,
+        Ok(Written::Changed) => CHANGED.to_owned(),
+        Ok(Written::Truncated(error)) => format!(
             "cannot write: {}, restore failed, the file may be truncated",
             reason(&error)
-        )),
-        Err(error) => Some(format!("cannot write: {}", reason(&error))),
-    }
-}
+        ),
+        Err(error) => format!("cannot write: {}", reason(&error)),
+    };
 
-fn write_fixed(path: &str, text: &str, read: &str) -> Option<Finding> {
-    let message = unwritten(write_file(path, text, read))?;
     Some(Finding {
         line: 1,
         col: 1,
@@ -501,7 +498,7 @@ pub fn format_file(input: Input, run: &Run) -> Outcome {
     if let (Some(fixed), Ok(read)) = (fixed, &text) {
         if !run.write {
             kept = Some(fixed);
-        } else if let Some(unwritten) = write_fixed(&path, &fixed, read) {
+        } else if let Some(unwritten) = unwritten(write_file(&path, &fixed, read)) {
             findings.push(unwritten);
             failed = true;
         } else {
@@ -556,6 +553,8 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     use super::*;
+    use crate::cli::printed;
+    use crate::testing::docs::{PANIC, PATH, at_page_origin, before_summary, output_fence};
     use crate::testing::scratch::Scratch;
 
     const SPREAD: &str = "function f() {\n  const x = {\n    a,\n  };\n  log(x);\n}\n";
@@ -591,6 +590,57 @@ mod tests {
         assert_eq!(
             outcome.crashed.as_deref(),
             Some("internal error on a.ts, left untouched: boom")
+        );
+    }
+
+    fn unwritten_rows(written: Written) -> String {
+        let outcome = Outcome {
+            findings: FileFindings {
+                path: PATH.to_owned(),
+                findings: unwritten(Ok(written)).into_iter().collect(),
+            },
+            failed: true,
+            ..Outcome::default()
+        };
+
+        printed(&merge_outcomes(vec![outcome]), None).0
+    }
+
+    fn crash_printed() -> (String, String) {
+        let line = line!() + 1;
+        let panic = catch_panic(|| panic!("{PANIC}")).unwrap_err();
+        let panic = at_page_origin(&panic, file!(), line);
+        let outcome = crashed(PATH.to_owned(), &panic, Unread::default());
+        printed(&merge_outcomes(vec![outcome]), None)
+    }
+
+    #[test]
+    fn fault_docs_changed_file() {
+        assert_eq!(
+            unwritten_rows(Written::Changed),
+            output_fence("Changed File")
+        );
+    }
+
+    #[test]
+    fn fault_docs_possibly_truncated_file() {
+        let full = io::Error::from_raw_os_error(libc::ENOSPC);
+        assert_eq!(
+            unwritten_rows(Written::Truncated(full)),
+            output_fence("Possibly Truncated File")
+        );
+    }
+
+    #[test]
+    fn fault_docs_internal_error() {
+        assert_eq!(crash_printed().0, output_fence("Internal Error"));
+    }
+
+    #[test]
+    fn fault_docs_internal_error_on_stderr() {
+        assert_eq!(
+            before_summary(&crash_printed().1),
+            output_fence("Internal Error on Stderr")
         );
     }
 
@@ -1199,8 +1249,8 @@ mod tests {
         fs::write(&file, SPREAD).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
 
-        let message = unwritten(write_in_place(&file, SPACED, SPREAD));
-        assert_eq!(message.as_deref(), Some("cannot write: permission denied"));
+        let finding = unwritten(write_in_place(&file, SPACED, SPREAD)).unwrap();
+        assert_eq!(finding.message, "cannot write: permission denied");
         assert_eq!(fs::read_to_string(&file).unwrap(), SPREAD);
     }
 
