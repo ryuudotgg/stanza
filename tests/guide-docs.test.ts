@@ -6,10 +6,11 @@ import catalog from "../docs/lib/catalog.json";
 import { hookSettings, printJson } from "../docs/lib/hooks.ts";
 import { platforms } from "../scripts/packages.ts";
 import { archiveName, expectedAssetNames } from "../scripts/release.ts";
-import { everyTableWithHeader, fence, page } from "./docs-support.ts";
+import { everyTableWithHeader, fence, outputFences, page } from "./docs-support.ts";
 import { gitBinary, run, scratch, scratchGitRepository, unfixed, wall } from "./support.ts";
 
 const root = join(import.meta.dir, "..");
+const fences = outputFences();
 
 const binaryTabs = [
   { tab: "macOS", platform: /^darwin-/, checksum: "shasum -a 256 -c" },
@@ -57,22 +58,21 @@ test("the getting started page walks through what check and fix do", () => {
   mkdirSync(join(cwd, "src"));
   cpSync(join(example, "example.before.ts"), file);
 
-  const text = page("/getting-started").processed;
-
+  const url = "/getting-started";
   const checked = run({ cwd }, "--check", "src");
   expect(checked.code).toBe(1);
-  expect(fence(text, "Output")).toBe(checked.stdout.trimEnd());
-  expect(fence(text, "Summary")).toBe(checked.stderr.trimEnd());
+  fences.text(url, "Output", checked.stdout);
+  fences.text(url, "Summary", checked.stderr);
 
   const fixed = run({ cwd }, "--fix", "src");
   expect(fixed.code).toBe(0);
   expect(readFileSync(file, "utf8")).toBe(readFileSync(join(example, "example.after.ts"), "utf8"));
-  expect(fence(text, "Fix Summary")).toBe(fixed.stderr.trimEnd());
+  fences.text(url, "Fix Summary", fixed.stderr);
 
   const rechecked = run({ cwd }, "--check", "src");
   expect(rechecked.code).toBe(0);
   expect(rechecked.stdout).toBe("");
-  expect(fence(text, "Clean Summary")).toBe(rechecked.stderr.trimEnd());
+  fences.text(url, "Clean Summary", rechecked.stderr);
 });
 
 function registrationFence(url: string, title: string, hunks = false): string {
@@ -148,8 +148,20 @@ test("the pre-commit page prints the fix command a blocked commit prints", () =>
   expect(checked.code).toBe(1);
 
   const [summary, last] = checked.stderr.trimEnd().split("\n").slice(-2);
-  expect(fence(text, "Summary")).toBe(summary!);
-  expect(fence(text, "Fix command")).toBe(last!.replace(cwd, "/path/to/repo"));
+  fences.text("/guides/pre-commit", "Summary", `${summary}\n`);
+  fences.text("/guides/pre-commit", "Fix command", `${last!.replace(cwd, "/path/to/repo")}\n`);
+});
+
+test("the Lefthook example runs the command the Git hook execs", () => {
+  const text = page("/guides/pre-commit").processed;
+  const execed = /^exec (.+)$/m.exec(fence(text, "pre-commit"))?.[1];
+  expect(execed).toBe("stanza --check --staged");
+
+  const lefthook = Bun.YAML.parse(fence(text, "lefthook.yml")) as {
+    "pre-commit": { commands: { stanza: { run: string } } };
+  };
+
+  expect(lefthook["pre-commit"].commands.stanza.run).toBe(execed!);
 });
 
 const isolatedGit = {
@@ -246,4 +258,8 @@ test("the editors page accepts the exit code --fix --stdin gives for findings it
   const conform = fence(page("/guides/editors").processed, "conform.lua");
   expect(conform).toContain('args = { "--fix", "--stdin", "$FILENAME" }');
   expect(conform).toContain("exit_codes = { 0, 1 }");
+});
+
+test("every titled output fence on the guide pages is compared with a run", () => {
+  fences.expectComplete(["/getting-started", "/guides/pre-commit"]);
 });
