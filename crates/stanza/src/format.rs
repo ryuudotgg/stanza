@@ -55,14 +55,6 @@ impl Findings {
         Findings { files }
     }
 
-    fn of(file: FileFindings) -> Self {
-        if file.findings.is_empty() {
-            return Findings::default();
-        }
-
-        Findings::new(vec![file])
-    }
-
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
@@ -82,7 +74,6 @@ pub struct Formatted {
     pub failed: bool,
     pub checked: usize,
     pub generated: usize,
-    pub kept: Option<String>,
     pub rewritten: Vec<String>,
     pub unread: Unread,
     pub crashed: Vec<String>,
@@ -92,7 +83,20 @@ impl Formatted {
     pub fn only_generated(&self) -> bool {
         self.checked == 0 && self.generated > 0
     }
+}
 
+#[derive(Default)]
+pub struct Outcome {
+    pub findings: FileFindings,
+    pub failed: bool,
+    pub generated: bool,
+    pub kept: Option<String>,
+    pub rewritten: Option<String>,
+    pub unread: Unread,
+    pub crashed: Option<String>,
+}
+
+impl Outcome {
     pub(crate) fn failure(path: String, rule: Rule, message: String, unread: Unread) -> Self {
         let finding = Finding {
             line: 1,
@@ -101,15 +105,14 @@ impl Formatted {
             message,
         };
 
-        Formatted {
-            findings: Findings::of(FileFindings {
+        Outcome {
+            findings: FileFindings {
                 path,
                 findings: vec![finding],
-            }),
+            },
             failed: true,
-            checked: 1,
             unread,
-            ..Formatted::default()
+            ..Outcome::default()
         }
     }
 }
@@ -438,16 +441,16 @@ pub fn catch_panic<T>(work: impl FnOnce() -> T) -> Result<T, String> {
 #[cfg(test)]
 pub const PANICS: &str = "panics.ts";
 
-fn crashed(output: String, panic: &str, unread: Unread) -> Formatted {
+fn crashed(output: String, panic: &str, unread: Unread) -> Outcome {
     let line = format!("internal error on {output}, left untouched: {panic}");
     let message = format!("internal error ({panic}), left untouched");
-    Formatted {
-        crashed: vec![line],
-        ..Formatted::failure(output, Rule::Error, message, unread)
+    Outcome {
+        crashed: Some(line),
+        ..Outcome::failure(output, Rule::Error, message, unread)
     }
 }
 
-pub fn format_file(input: Input, run: &Run) -> Formatted {
+pub fn format_file(input: Input, run: &Run) -> Outcome {
     let Input {
         path,
         output,
@@ -468,13 +471,13 @@ pub fn format_file(input: Input, run: &Run) -> Formatted {
     let result = match caught {
         Err(panic) => return crashed(output, &panic, unread),
         Ok(Err(message)) => {
-            return Formatted::failure(output, Rule::Parse, message.clone(), unread);
+            return Outcome::failure(output, Rule::Parse, message.clone(), unread);
         }
         Ok(Ok(None)) => {
-            return Formatted {
-                generated: 1,
+            return Outcome {
+                generated: true,
                 unread,
-                ..Formatted::default()
+                ..Outcome::default()
             };
         }
         Ok(Ok(Some(result))) => result,
@@ -485,7 +488,7 @@ pub fn format_file(input: Input, run: &Run) -> Formatted {
             error: Some(error), ..
         }) => {
             let message = format!("fixed text does not parse ({error}), left untouched");
-            return Formatted::failure(output, Rule::Error, message, unread);
+            return Outcome::failure(output, Rule::Error, message, unread);
         }
         Some(Fixed { text, error: None }) => Some(text),
         None => None,
@@ -494,7 +497,7 @@ pub fn format_file(input: Input, run: &Run) -> Formatted {
     let mut findings = result.findings;
     let mut failed = result.parse_error;
     let mut kept = None;
-    let mut rewritten = Vec::new();
+    let mut rewritten = None;
     if let (Some(fixed), Ok(read)) = (fixed, &text) {
         if !run.write {
             kept = Some(fixed);
@@ -502,33 +505,31 @@ pub fn format_file(input: Input, run: &Run) -> Formatted {
             findings.push(unwritten);
             failed = true;
         } else {
-            rewritten.push(output.clone());
+            rewritten = Some(output.clone());
         }
     }
 
-    Formatted {
-        findings: Findings::of(FileFindings {
+    Outcome {
+        findings: FileFindings {
             path: output,
             findings,
-        }),
+        },
         failed,
-        checked: 1,
         kept,
         rewritten,
         unread,
-        ..Formatted::default()
+        ..Outcome::default()
     }
 }
 
-pub fn merge_outcomes(outcomes: Vec<Formatted>) -> Formatted {
+pub fn merge_outcomes(outcomes: Vec<Outcome>) -> Formatted {
     let mut files = Vec::new();
     let mut merged = Formatted::default();
     for outcome in outcomes {
-        files.extend(outcome.findings.files);
+        files.push(outcome.findings);
         merged.failed |= outcome.failed;
-        merged.checked += outcome.checked;
-        merged.generated += outcome.generated;
-        merged.kept = outcome.kept.or(merged.kept);
+        merged.checked += usize::from(!outcome.generated);
+        merged.generated += usize::from(outcome.generated);
         merged.rewritten.extend(outcome.rewritten);
         merged.unread.braces.extend(outcome.unread.braces);
         merged.unread.width.extend(outcome.unread.width);
@@ -586,21 +587,21 @@ mod tests {
 
     #[test]
     fn a_panic_names_the_file_it_left_untouched() {
-        let formatted = crashed("a.ts".to_owned(), "boom", Unread::default());
+        let outcome = crashed("a.ts".to_owned(), "boom", Unread::default());
         assert_eq!(
-            formatted.crashed,
-            ["internal error on a.ts, left untouched: boom"]
+            outcome.crashed.as_deref(),
+            Some("internal error on a.ts, left untouched: boom")
         );
     }
 
     #[test]
     fn a_failed_file_beside_a_generated_one_counts_as_checked() {
-        let generated = Formatted {
-            generated: 1,
-            ..Formatted::default()
+        let generated = Outcome {
+            generated: true,
+            ..Outcome::default()
         };
 
-        let failed = Formatted::failure(
+        let failed = Outcome::failure(
             "a.ts".to_owned(),
             Rule::Parse,
             "x".to_owned(),
@@ -610,13 +611,78 @@ mod tests {
         assert_eq!((merged.checked, merged.generated), (1, 1));
         assert!(!merged.only_generated());
 
-        let generated = || Formatted {
-            generated: 1,
-            ..Formatted::default()
+        let generated = || Outcome {
+            generated: true,
+            ..Outcome::default()
         };
 
         assert!(merge_outcomes(vec![generated(), generated()]).only_generated());
         assert!(!merge_outcomes(Vec::new()).only_generated());
+    }
+
+    #[test]
+    fn merged_findings_sort_by_path_then_position() {
+        let finding = |line, col, rule| Finding {
+            line,
+            col,
+            rule,
+            message: String::new(),
+        };
+
+        let outcome = |path: &str, findings| Outcome {
+            findings: FileFindings {
+                path: path.to_owned(),
+                findings,
+            },
+            ..Outcome::default()
+        };
+
+        let merged = merge_outcomes(vec![
+            outcome(
+                "z.ts",
+                vec![
+                    finding(3, 1, Rule::Wall),
+                    finding(1, 5, Rule::Wall),
+                    finding(1, 2, Rule::Wall),
+                ],
+            ),
+            outcome("m.ts", Vec::new()),
+            outcome(
+                "a.ts",
+                vec![
+                    finding(2, 1, Rule::Wall),
+                    finding(1, 9, Rule::Wall),
+                    finding(2, 1, Rule::BlockSpacing),
+                ],
+            ),
+        ]);
+
+        let paths: Vec<&str> = merged
+            .findings
+            .files()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+
+        assert_eq!(paths, ["a.ts", "z.ts"]);
+
+        let order: Vec<(&str, usize, usize, Rule)> = merged
+            .findings
+            .ordered()
+            .map(|at| (at.path, at.finding.line, at.finding.col, at.finding.rule))
+            .collect();
+
+        assert_eq!(
+            order,
+            [
+                ("a.ts", 1, 9, Rule::Wall),
+                ("a.ts", 2, 1, Rule::BlockSpacing),
+                ("a.ts", 2, 1, Rule::Wall),
+                ("z.ts", 1, 2, Rule::Wall),
+                ("z.ts", 1, 5, Rule::Wall),
+                ("z.ts", 3, 1, Rule::Wall),
+            ]
+        );
     }
 
     #[test]
@@ -634,11 +700,11 @@ mod tests {
             write: false,
         };
 
-        let formatted = format_file(input, &run);
-        assert!(formatted.failed);
-        let findings: Vec<(Rule, &str)> = formatted
+        let outcome = format_file(input, &run);
+        assert!(outcome.failed);
+        let findings: Vec<(Rule, &str)> = outcome
             .findings
-            .ordered()
+            .located()
             .map(|located| (located.finding.rule, located.finding.message.as_str()))
             .collect();
 

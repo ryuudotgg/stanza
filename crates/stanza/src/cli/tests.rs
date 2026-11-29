@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::args::parse_arguments;
 use super::look::Look;
 use super::report::{FINDINGS_CHUNK, Report, empty_message, write_findings};
-use super::run::{Finished, finish_files};
+use super::run::finish_files;
 use super::*;
 use crate::engine::rules::Rule;
 use crate::engine::types::{FileFindings, Finding, Located};
@@ -239,23 +239,24 @@ fn finished_with(pool_warning: Option<&str>) -> (String, String, i32) {
     let (mut io, stdout, stderr) = test_io();
     let args = parse_arguments(&["--check".into(), ".".into()]).unwrap();
     let generated = empty_message(EmptyReason::Generated, &[".".to_owned()]);
-    let finished = Finished {
-        formatted: Formatted {
-            findings: Findings::default(),
-            failed: false,
-            checked: 0,
-            generated: 1,
-            kept: None,
-            rewritten: Vec::new(),
-            unread: Unread::default(),
-            crashed: Vec::new(),
-        },
-        selection_errors: Vec::new(),
-        pool_warning: pool_warning.map(str::to_owned),
-        generated: Some(Box::new(move || vec![generated])),
+    let formatted = Formatted {
+        findings: Findings::default(),
+        failed: false,
+        checked: 0,
+        generated: 1,
+        rewritten: Vec::new(),
+        unread: Unread::default(),
+        crashed: Vec::new(),
     };
 
-    let code = finish_files(&args, &mut io, finished);
+    let code = finish_files(
+        &args,
+        &mut io,
+        &formatted,
+        &[],
+        pool_warning.map(str::to_owned),
+        Some(Box::new(move || vec![generated])),
+    );
     (stdout.take_text(), stderr.take_text(), code)
 }
 

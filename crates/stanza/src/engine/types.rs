@@ -26,7 +26,7 @@ pub fn compare_in_file(left: &Finding, right: &Finding) -> Ordering {
         .then_with(|| left.rule.id().cmp(right.rule.id()))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FileFindings {
     pub path: String,
     pub findings: Vec<Finding>,
