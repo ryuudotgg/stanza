@@ -1,6 +1,10 @@
 // libtest runs every #[test] on a spawned thread, and thread_stack reads RLIMIT_STACK only on the main thread, so this target has no harness.
 
 #[cfg(target_os = "linux")]
+#[path = "../src/stack.rs"]
+mod stack;
+
+#[cfg(target_os = "linux")]
 fn main() {
     const LOWERED: libc::rlim_t = 4 << 20;
 
@@ -16,7 +20,7 @@ fn main() {
     let lowered = unsafe { libc::setrlimit(libc::RLIMIT_STACK, &limit) };
     assert_eq!(lowered, 0);
 
-    assert_eq!(stanza::pool::thread_stack(), Some(4 << 20));
+    assert_eq!(stack::thread_stack(), Some(4 << 20));
 }
 
 #[cfg(not(target_os = "linux"))]

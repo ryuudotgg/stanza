@@ -2,16 +2,11 @@ mod batch;
 mod catalog;
 
 use std::io::Write;
-use std::process::ExitCode;
 
-use mimalloc::MiMalloc;
 use serde_json::json;
-use stanza::files::{GIT_MISSING, Repositories, collect_files, has_git, is_generated_header};
-use stanza::paths::resolve;
-use stanza::pool;
 
-#[global_allocator]
-static ALLOCATOR: MiMalloc = MiMalloc;
+use crate::files::{GIT_MISSING, Repositories, collect_files, has_git, is_generated_header};
+use crate::paths::resolve;
 
 // The CLI skips these files while formatting, but batch formats whatever it is sent.
 fn generated_header(path: &str) -> bool {
@@ -45,7 +40,7 @@ fn select(args: &[String], cwd: &str) -> Result<String, String> {
 
 const USAGE: &str = "Usage: stanza-dev batch\n       stanza-dev select [--keep-generated] <paths...>\n       stanza-dev catalog";
 
-fn run(args: &[String], cwd: &str) -> u8 {
+pub fn run(args: &[String], cwd: &str) -> u8 {
     let printed = match args.split_first() {
         Some((command, rest)) if command == "select" => select(rest, cwd),
         Some((command, [])) if command == "catalog" => Ok(catalog::catalog()),
@@ -67,20 +62,6 @@ fn run(args: &[String], cwd: &str) -> u8 {
             2
         }
     }
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-
-    let cwd = std::env::current_dir()
-        .expect("the working directory is readable")
-        .to_string_lossy()
-        .into_owned();
-
-    ExitCode::from(pool::on_largest_stack(|_| run(&args, &cwd)))
 }
 
 #[cfg(test)]

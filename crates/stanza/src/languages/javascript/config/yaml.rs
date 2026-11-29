@@ -23,6 +23,7 @@ pub enum Tree {
     Object(IndexMap<String, Tree>),
 }
 
+#[cfg(test)]
 pub fn load(file: &str) -> Option<Tree> {
     parse(&read(file)?)
 }

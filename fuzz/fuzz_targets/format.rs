@@ -6,12 +6,10 @@ use oxc_ast::ast::NumericLiteral;
 use oxc_ast_visit::VisitMut;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use stanza::engine::types::{FileResult, Fixed, Mode};
-use stanza::engine::doc::Ruler;
-use stanza::languages::{FALLBACK_LAYOUT, Layout, Limit, Settings};
-use stanza::languages::javascript::entry::ENTRY;
-use stanza::languages::javascript::parse::{parse, source_type};
-use stanza::pool::on_largest_stack;
+use stanza::fuzzing::format::{
+    ENTRY, FALLBACK_LAYOUT, FileResult, Fixed, Layout, Limit, Mode, Ruler, Settings,
+    on_largest_stack, parse, source_type,
+};
 
 const COLUMNS: [usize; 4] = [80, 40, 120, 100];
 const RULERS: [Ruler; 3] = [Ruler::Prettier, Ruler::Biome, Ruler::Oxfmt];

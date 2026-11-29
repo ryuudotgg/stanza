@@ -3,12 +3,10 @@
 use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
-use stanza::files::gitignore::{ignored_by_rules, parse_ignore};
-use stanza::languages::javascript::config::coverage::Name;
-use stanza::languages::javascript::config::editor_glob::{Rules, SectionGlob, SectionPath};
-use stanza::languages::javascript::config::glob::{Globs, Mode, glob_reach, pattern_list};
-use stanza::languages::javascript::config::override_glob::{Anchor, OverrideGlob, Target};
-use stanza::languages::javascript::config::width::Formatter;
+use stanza::fuzzing::globs::{
+    Anchor, Formatter, Globs, Mode, Name, OverrideGlob, Rules, SectionGlob, SectionPath, Target,
+    glob_reach, ignored_by_rules, parse_ignore, pattern_list,
+};
 
 const PATTERN_CAP: usize = 1024;
 const PATH_CAP: usize = 4096;
