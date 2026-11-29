@@ -47,7 +47,6 @@ pub struct Io {
     pub cwd: Result<String, String>,
     pub stack: Option<usize>,
     pub workers: Option<String>,
-    pub agent_hooks: Option<String>,
     pub look: Look,
     pub stdin: Box<dyn FnMut() -> io::Result<Vec<u8>>>,
     pub stdout: Box<dyn Write>,
@@ -82,7 +81,6 @@ impl Io {
             cwd,
             stack,
             workers: env("STANZA_WORKERS").map(|value| value.to_string_lossy().into_owned()),
-            agent_hooks: env("AGENT_HOOKS").map(|value| value.to_string_lossy().into_owned()),
             look: Look::of(&env, io::stdout().is_terminal(), io::stderr().is_terminal()),
             stdin: Box::new(|| {
                 let mut bytes = Vec::new();
@@ -242,8 +240,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::cli::run;
-    use crate::pool::STACK_LADDER;
+    use crate::cli::tests::{run_cli, stdin, test_io};
+    use crate::testing::scratch::Scratch;
 
     enum Reply {
         Accept(usize),
@@ -304,20 +302,11 @@ mod tests {
 
     fn check_into(stdout: Box<dyn Write>) -> (i32, String) {
         let stderr = Scripted::new([]);
-        let mut io = Io {
-            cwd: Ok("/".to_owned()),
-            stack: Some(STACK_LADDER[0]),
-            workers: None,
-            agent_hooks: None,
-            look: Look::default(),
-            stdin: Box::new(|| Ok(BRACED.as_bytes().to_vec())),
-            stdout,
-            stderr: Box::new(stderr.clone()),
-            unwritten: None,
-        };
-
-        let args = ["--check", "--stdin", "x.ts"].map(str::to_owned);
-        let code = run(&args, &mut io);
+        let (mut io, _, _) = test_io();
+        io.stdin = stdin(BRACED);
+        io.stdout = stdout;
+        io.stderr = Box::new(stderr.clone());
+        let code = run_cli(io, &["--check", "--stdin", "x.ts"]);
         let stderr = String::from_utf8(stderr.0.take().received).unwrap();
         (code, stderr)
     }
@@ -336,29 +325,16 @@ mod tests {
 
     #[test]
     fn a_report_stdout_cannot_take_ends_with_the_write_failure_and_no_summary() {
-        let dir = std::env::temp_dir().join(format!("stanza-unwritten-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.ts");
-        std::fs::write(&file, BRACED).unwrap();
+        let scratch = Scratch::new("unwritten");
+        scratch.write("a.ts", BRACED);
 
         let stdout = Scripted::new([Reply::Fail(io::Error::from_raw_os_error(libc::ENOSPC))]);
         let stderr = Scripted::new([]);
-        let mut io = Io {
-            cwd: Ok("/".to_owned()),
-            stack: Some(STACK_LADDER[0]),
-            workers: None,
-            agent_hooks: None,
-            look: Look::default(),
-            stdin: Box::new(|| Ok(Vec::new())),
-            stdout: Box::new(LineWriter::new(stdout)),
-            stderr: Box::new(stderr.clone()),
-            unwritten: None,
-        };
-
-        let args = ["--check".to_owned(), file.to_string_lossy().into_owned()];
-        let code = run(&args, &mut io);
+        let (mut io, _, _) = test_io();
+        io.stdout = Box::new(LineWriter::new(stdout));
+        io.stderr = Box::new(stderr.clone());
+        let code = run_cli(io, &["--check", &scratch.join("a.ts")]);
         let stderr = String::from_utf8(stderr.0.take().received).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(code, 2);
         assert_eq!(
             stderr,
