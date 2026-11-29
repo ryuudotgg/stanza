@@ -5,7 +5,8 @@ use oxc_span::GetSpan;
 use crate::engine::explain::{Opening, Verdict};
 use crate::engine::model::{BracePass, Doc, Rejection};
 use crate::languages::{
-    BracesSetting, ConfigHold, Entry, Examined, Language, Layout, WidthFrom, WidthSetting,
+    BracesSetting, ConfigHold, Entry, Examined, Language, Layout, NamePattern, WidthFrom,
+    WidthSetting,
 };
 
 use super::braces::{Controlled, brace_edits, openings, verdict};
@@ -16,22 +17,7 @@ use super::facts::Node;
 use super::scan::{examine, examine_source};
 
 const EXTENSIONS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
-
-fn generated_name(name: &str) -> bool {
-    name.contains(".generated.")
-        || EXTENSIONS.iter().any(|extension| {
-            name.strip_suffix(extension).is_some_and(|stem| {
-                stem.ends_with(".gen") || (extension.ends_with("js") && stem.ends_with(".min"))
-            })
-        })
-}
-
-fn skips_name(name: &str, keep_generated: bool) -> bool {
-    name.ends_with(".d.ts")
-        || name.ends_with(".d.mts")
-        || name.ends_with(".d.cts")
-        || (!keep_generated && generated_name(name))
-}
+const MINIFIED: [&str; 3] = [".js", ".mjs", ".cjs"];
 
 pub(crate) struct JavaScript;
 
@@ -48,13 +34,16 @@ impl Language for JavaScript {
         "migrations",
         "drizzle",
     ];
+    const DECLARATIONS: &'static [NamePattern] =
+        &[NamePattern::Ending(".d", &[".ts", ".mts", ".cts"])];
+    const GENERATED: &'static [NamePattern] = &[
+        NamePattern::Ending(".gen", &EXTENSIONS),
+        NamePattern::Within(".generated."),
+        NamePattern::Ending(".min", &MINIFIED),
+    ];
 
     type Node<'a> = Node<'a>;
     type Body<'a> = Controlled<'a>;
-
-    fn skips_name(name: &str, keep_generated: bool) -> bool {
-        skips_name(name, keep_generated)
-    }
 
     fn anchor(node: &Node) -> usize {
         node.anchor()
@@ -165,16 +154,26 @@ mod tests {
         ];
 
         for (name, generated) in cases {
-            assert_eq!(generated_name(name), generated, "{name}");
+            assert_eq!(ENTRY.skips_name(name, false), generated, "{name}");
         }
+    }
+
+    #[test]
+    fn minified_names_cover_every_registered_js_extension() {
+        let js: Vec<&str> = EXTENSIONS
+            .into_iter()
+            .filter(|extension| extension.ends_with("js"))
+            .collect();
+
+        assert_eq!(MINIFIED.to_vec(), js);
     }
 
     #[test]
     fn declaration_files_stay_skipped_when_keeping_generated() {
         for name in ["a.d.ts", "a.d.mts", "a.d.cts"] {
-            assert!(skips_name(name, true), "{name}");
+            assert!(ENTRY.skips_name(name, true), "{name}");
         }
 
-        assert!(!skips_name("a.gen.ts", true));
+        assert!(!ENTRY.skips_name("a.gen.ts", true));
     }
 }

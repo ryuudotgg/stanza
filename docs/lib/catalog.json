@@ -214,6 +214,36 @@
     ".mjs",
     ".cjs"
   ],
+  "declarations": [
+    "*.d.ts",
+    "*.d.mts",
+    "*.d.cts"
+  ],
+  "generated": [
+    "*.gen.ts",
+    "*.gen.tsx",
+    "*.gen.mts",
+    "*.gen.cts",
+    "*.gen.js",
+    "*.gen.jsx",
+    "*.gen.mjs",
+    "*.gen.cjs",
+    "*.generated.*",
+    "*.min.js",
+    "*.min.mjs",
+    "*.min.cjs"
+  ],
+  "directories": [
+    "node_modules",
+    "dist",
+    "build",
+    ".git",
+    ".next",
+    "out",
+    "coverage",
+    "migrations",
+    "drizzle"
+  ],
   "hook": {
     "events": [
       "Stop",

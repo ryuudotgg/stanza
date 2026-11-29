@@ -3,8 +3,16 @@ use serde_json::{Map, Value as Json, json};
 use crate::cli::usage::{FLAGS, REGISTRATIONS, USAGE};
 use crate::engine::rules::RULES;
 use crate::hook::{HOOK_EVENTS, SHOWN_FINDINGS, TOOL_EVENTS};
+use crate::languages::NamePattern;
 use crate::languages::javascript::entry::ENTRY;
 use crate::pool::{DEFAULT_WORKERS, MOST_WORKERS, THRESHOLD};
+
+fn globs(patterns: &[NamePattern]) -> Vec<String> {
+    patterns
+        .iter()
+        .flat_map(|pattern| pattern.globs())
+        .collect()
+}
 
 pub fn catalog() -> String {
     let rules: Map<String, Json> = RULES
@@ -43,6 +51,9 @@ pub fn catalog() -> String {
         "usage": USAGE,
         "registrations": registrations,
         "extensions": ENTRY.extensions,
+        "declarations": globs(ENTRY.declarations),
+        "generated": globs(ENTRY.generated),
+        "directories": ENTRY.directories,
         "hook": {
             "events": HOOK_EVENTS,
             "tools": tools,
