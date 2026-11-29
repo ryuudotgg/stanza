@@ -1,15 +1,15 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::panic::{self, AssertUnwindSafe};
+use std::panic;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
-use crate::format::panic_text;
+use crate::panic::catch_for_replay;
 
 pub type Settled<T> = Result<T, String>;
 
 pub fn settled<T>(work: impl FnOnce() -> T) -> Settled<T> {
-    panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| panic_text(&*payload))
+    catch_for_replay(work)
 }
 
 pub fn replay(panic: &str) -> ! {

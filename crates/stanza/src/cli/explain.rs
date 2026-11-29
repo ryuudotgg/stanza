@@ -6,10 +6,10 @@ use crate::files::{
     EmptyReason, GIT_MISSING, Repositories, collect_files, empty_reasons, has_git,
     is_generated_header, missing, supplied,
 };
+use crate::format::{decode, without_mark};
 use crate::languages::entry_for;
 use crate::os::{realpath, reason};
 use crate::paths::shown;
-use crate::step::{decode, without_mark};
 
 pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io) -> i32 {
     let Some(cwd) = required_cwd(io) else {

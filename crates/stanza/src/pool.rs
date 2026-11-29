@@ -5,8 +5,8 @@ use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use crate::format::catch_panic;
 use crate::os::reason;
+use crate::panic::catch_panic;
 
 pub const THRESHOLD: usize = 64;
 pub const DEFAULT_WORKERS: usize = 8;

@@ -1138,7 +1138,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::step::decode;
+    use crate::format::decode;
     use crate::testing::scratch::{Scratch, authored_git, commit, git};
 
     #[test]

@@ -11,9 +11,8 @@ use super::*;
 use crate::engine::rules::Rule;
 use crate::engine::types::{FileFindings, Finding, Located};
 use crate::files::EmptyReason;
-use crate::format::{Findings, Formatted};
+use crate::format::{Findings, Formatted, Unread};
 use crate::pool::{SPAWNED, STACK_LADDER};
-use crate::step::Unread;
 use crate::testing::docs::{PANIC, PATH, at_page_origin, output_fence};
 use crate::testing::scratch::{Scratch, git};
 
@@ -887,16 +886,31 @@ fn a_panic_evaluating_a_config_errors_only_the_files_that_need_it() {
 
 #[test]
 fn config_panic_first_location() {
-    let tree = config_crash_tree("first-location", &["broken/a.ts"]);
+    let tree = config_crash_tree("first-location", &["broken/a.ts", "broken/b.ts"]);
     let dir = tree.path();
-    let (_, stderr, code) = run_at(dir, &["--check", "broken/a.ts"], "0");
-    let first = stderr.lines().next().unwrap();
-    let expected = crash_line("broken/a.ts", &config_injected());
+    let (_, stderr, code) = run_at(dir, &["--check", "broken/a.ts", "broken/b.ts"], "0");
+    let lines: Vec<String> = stderr
+        .lines()
+        .take(2)
+        .map(|line| format!("{line}\n"))
+        .collect();
     assert_eq!(
-        (format!("{first}\n"), code),
-        (format!("stanza: {expected}"), 2)
+        (lines, code),
+        (
+            vec![
+                format!("stanza: {}", crash_line("broken/a.ts", &config_injected())),
+                format!(
+                    "stanza: {}",
+                    crash_line(
+                        "broken/b.ts",
+                        "injected panic at crates/stanza/src/memo.rs:16"
+                    )
+                ),
+            ],
+            2
+        )
     );
-    assert!(!stderr.contains("memo.rs"), "{stderr}");
+    assert_eq!(stderr.matches(" at crates/").count(), 2, "{stderr}");
 }
 
 #[test]

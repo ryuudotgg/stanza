@@ -12,9 +12,8 @@ use crate::engine::doc::terminal_columns;
 use crate::engine::rules::RULES;
 use crate::engine::types::{Braces, Finding, Located, Mode};
 use crate::files::{EmptyReason, StagedFile};
-use crate::format::{Findings, Formatted};
+use crate::format::{Findings, Formatted, Unread};
 use crate::paths::{invalid_name, relative, relative_bytes, shown};
-use crate::step::Unread;
 
 pub(crate) fn invalid_lines(cwd: Option<&str>, names: &[PathBuf]) -> Vec<String> {
     let mut printed: Vec<Vec<u8>> = names

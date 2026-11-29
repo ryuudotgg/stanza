@@ -829,9 +829,8 @@ pub(super) fn json_value(json: &Json) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     use super::*;
+    use crate::panic::catch_panic;
 
     #[test]
     fn active_values_clear_when_their_frame_ends() {
@@ -866,13 +865,13 @@ mod tests {
         assert_eq!(cycles(&context), 1);
         drop(sibling);
 
-        let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let unwound = catch_panic(|| {
             let _entered = context.activate(&object);
             assert!(active(&context));
             panic!("a failed walk");
-        }));
+        });
 
-        assert!(unwound.is_err());
+        assert!(unwound.unwrap_err().starts_with("a failed walk at "));
         assert!(!active(&context));
     }
 }

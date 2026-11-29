@@ -7,10 +7,10 @@ use serde_json::Value as Json;
 use stanza::engine::explain::Request as ExplainRequest;
 use stanza::engine::types::{Braces, FileFindings, FileResult, Fixed, Mode};
 use stanza::files::Changed;
-use stanza::format::{catch_panic, silence_caught_panics};
+use stanza::format::{Unread, format_text, without_mark};
 use stanza::languages::source_entry;
+use stanza::panic::{catch_panic, silence_caught_panics};
 use stanza::paths::{basename, dirname, relative, resolve};
-use stanza::step::{Unread, format_text, without_mark};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]

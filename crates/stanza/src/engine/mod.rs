@@ -444,8 +444,8 @@ mod tests {
     use super::*;
     use crate::engine::types::Braces;
     use crate::engine::wall_fixtures::{calls, guards, wall_body};
+    use crate::format::{Unread, format_text};
     use crate::languages::FALLBACK_LAYOUT;
-    use crate::step::{Unread, format_text};
     use crate::testing::timing::{
         LINEAR_GROWTH_CAP, assert_bounded, cpu_ms, on_deep_stack, ratio, slope,
     };

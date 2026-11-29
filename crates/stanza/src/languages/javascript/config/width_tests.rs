@@ -5,7 +5,7 @@ use std::os::unix::fs::symlink;
 use super::super::tests::dir_with;
 use super::*;
 use crate::engine::types::Mode;
-use crate::step::{Unread, format_text};
+use crate::format::{Unread, format_text};
 use crate::testing::scratch::Scratch;
 
 const PRETTIER: (&str, &str) = (
