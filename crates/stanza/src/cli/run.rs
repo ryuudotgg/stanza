@@ -17,13 +17,12 @@ use crate::files::{
     locate_changed, non_utf8_arguments, non_utf8_reason, stdin_target, unique,
 };
 use crate::format::{
-    Formatted, Input, Outcome, Run, format_file, format_inputs, hard_linked, merge_outcomes,
-    read_text,
+    Formatted, Input, Outcome, Run, Unread, decode, format_file, format_inputs, hard_linked,
+    merge_outcomes, read_text,
 };
 use crate::os::reason;
 use crate::paths::quoted;
 use crate::pool::{cores, run_pooled, worker_count};
-use crate::step::{Unread, decode};
 
 pub(crate) fn run_stdin(input: &str, args: &Arguments, io: &mut Io) -> i32 {
     let source = match (io.stdin)() {
