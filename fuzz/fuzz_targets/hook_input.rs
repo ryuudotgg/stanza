@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use stanza::hook::{hook_input, recorded_writes_in};
+use stanza::fuzzing::hook_input::{hook_input, recorded_writes_in};
 
 fuzz_target!(|bytes: &[u8]| {
     let first = recorded_writes_in(bytes);

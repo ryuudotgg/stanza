@@ -4,13 +4,14 @@ use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value as Json;
-use stanza::engine::explain::Request as ExplainRequest;
-use stanza::engine::types::{Braces, FileFindings, FileResult, Fixed, Mode};
-use stanza::files::Changed;
-use stanza::format::{Unread, format_text, without_mark};
-use stanza::languages::source_entry;
-use stanza::panic::{catch_panic, silence_caught_panics};
-use stanza::paths::{basename, dirname, relative, resolve};
+
+use crate::engine::explain::Request as ExplainRequest;
+use crate::engine::types::{Braces, FileFindings, FileResult, Fixed, Mode};
+use crate::files::Changed;
+use crate::format::{Unread, format_text, without_mark};
+use crate::languages::source_entry;
+use crate::panic::{catch_panic, silence_caught_panics};
+use crate::paths::{basename, dirname, relative, resolve};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]

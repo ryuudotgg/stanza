@@ -64,6 +64,7 @@ pub(super) fn recorded_writes(path: &str, clients: Clients) -> Option<(Format, I
     read_records(BufReader::with_capacity(1 << 16, file), clients)
 }
 
+#[cfg(any(test, fuzzing))]
 pub fn recorded_writes_in(contents: &[u8]) -> Option<IndexSet<String>> {
     read_records(contents, Clients::ClaudeOrCodex).map(|(_, written)| written)
 }

@@ -13,6 +13,7 @@ use transcript::{Clients, recorded_writes, written_files};
 
 pub use block::{SHOWN_FINDINGS, block_reason, reread_line};
 pub use input::{HOOK_EVENTS, HookInput, TOOL_EVENTS, hook_input};
+#[cfg(fuzzing)]
 pub use transcript::recorded_writes_in;
 
 #[derive(Debug)]

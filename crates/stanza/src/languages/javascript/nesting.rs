@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use oxc_span::SourceType;
 
-use crate::pool::thread_stack;
+use crate::stack::thread_stack;
 
 pub const MOST_LEVELS: usize = 10_000;
 

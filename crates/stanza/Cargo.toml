@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "stanza-dev"
-path = "src/dev/main.rs"
+path = "src/bin/stanza-dev.rs"
 
 [[test]]
 name = "main_thread_stack"
@@ -38,3 +38,6 @@ unicode-id-start = "1.5.0"
 [dev-dependencies]
 regex = "1.13.1"
 regex-syntax = "0.8.11"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

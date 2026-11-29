@@ -1,9 +1,10 @@
 use serde_json::{Map, Value as Json, json};
-use stanza::cli::usage::{FLAGS, REGISTRATIONS, USAGE};
-use stanza::engine::rules::RULES;
-use stanza::hook::{HOOK_EVENTS, SHOWN_FINDINGS, TOOL_EVENTS};
-use stanza::languages::javascript::entry::ENTRY;
-use stanza::pool::{DEFAULT_WORKERS, MOST_WORKERS, THRESHOLD};
+
+use crate::cli::usage::{FLAGS, REGISTRATIONS, USAGE};
+use crate::engine::rules::RULES;
+use crate::hook::{HOOK_EVENTS, SHOWN_FINDINGS, TOOL_EVENTS};
+use crate::languages::javascript::entry::ENTRY;
+use crate::pool::{DEFAULT_WORKERS, MOST_WORKERS, THRESHOLD};
 
 pub fn catalog() -> String {
     let rules: Map<String, Json> = RULES

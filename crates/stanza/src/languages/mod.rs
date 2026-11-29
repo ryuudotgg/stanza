@@ -147,6 +147,7 @@ pub struct Settings {
 }
 
 impl Settings {
+    #[cfg(any(test, fuzzing))]
     pub fn given(layout: Layout, keep_braces: bool) -> Self {
         let columns_text = match layout.limit {
             Limit::Columns(columns) => columns.to_string(),

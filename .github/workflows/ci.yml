@@ -82,6 +82,8 @@ jobs:
 
       - name: Fuzz Targets
         if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: --cfg fuzzing
         run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
       - name: Install Bun
