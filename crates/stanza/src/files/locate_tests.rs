@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 use std::sync::LazyLock;
 
 use super::{Location, Repositories};
+use crate::failure::{GitFailure, GitResult};
 use crate::os::{access, realpath};
 use crate::paths::join;
 use crate::testing::scratch::{Scratch, authored_git, git};
@@ -109,20 +110,25 @@ impl Environment {
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let reason = stderr
+        let said = stderr
             .split('\n')
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| match output.status.code() {
-                Some(code) => format!("exit {code}"),
-                None => format!(
-                    "killed by signal {}",
-                    output.status.signal().unwrap_or_default()
-                ),
-            });
+            .map(str::to_owned);
 
-        Location::Failed(format!("git rev-parse failed in {dir}: {reason}"))
+        let result = match output.status.code() {
+            Some(code) => GitResult::Exited { code, said },
+            None => GitResult::Killed {
+                signal: output.status.signal().unwrap_or_default(),
+                said,
+            },
+        };
+
+        Location::Failed(GitFailure {
+            subcommand: "rev-parse".to_owned(),
+            dir: dir.to_owned(),
+            result,
+        })
     }
 
     fn expect(&self, dir: &str, discoveries: usize) -> Location {
@@ -217,19 +223,57 @@ fn answers_its_parent() {
     };
 
     let dirs = fs::read_to_string(join(&exchange, "dirs")).unwrap();
-    let mut repositories = Repositories::new(None);
+    let mut repositories = Repositories::default();
     let mut written = String::new();
     for dir in dirs.split('\0') {
         let (kind, value) = match repositories.locate(dir) {
             Location::Repository(root) => ("repository", root),
             Location::Outside => ("outside", String::new()),
-            Location::Failed(error) => ("failed", error),
+            Location::Failed(error) => ("failed", encoded_failure(&error)),
         };
 
         written.push_str(&format!("{kind}\0{value}\0"));
     }
 
     fs::write(join(&exchange, "locations"), written).unwrap();
+}
+
+fn encoded_failure(failure: &GitFailure) -> String {
+    let (kind, number, said) = match &failure.result {
+        GitResult::Exited { code, said } => ("exited", *code, said),
+        GitResult::Killed { signal, said } => ("killed", *signal, said),
+        GitResult::Broke(error) => panic!("git broke: {error:?}"),
+    };
+
+    serde_json::json!({
+        "kind": kind,
+        "number": number,
+        "subcommand": failure.subcommand,
+        "dir": failure.dir,
+        "said": said,
+    })
+    .to_string()
+}
+
+fn decoded_failure(text: &str) -> GitFailure {
+    let record: serde_json::Value = serde_json::from_str(text).unwrap();
+    let field = |name: &str| record[name].as_str().map(str::to_owned);
+    let number = i32::try_from(record["number"].as_i64().unwrap()).unwrap();
+    let said = field("said");
+    let result = match field("kind").as_deref() {
+        Some("exited") => GitResult::Exited { code: number, said },
+        Some("killed") => GitResult::Killed {
+            signal: number,
+            said,
+        },
+        kind => panic!("an unknown git result {kind:?}"),
+    };
+
+    GitFailure {
+        subcommand: field("subcommand").unwrap(),
+        dir: field("dir").unwrap(),
+        result,
+    }
 }
 
 fn decoded_locations(bytes: &[u8]) -> Vec<Location> {
@@ -240,7 +284,7 @@ fn decoded_locations(bytes: &[u8]) -> Vec<Location> {
         .map(|pair| match pair {
             ["repository", root] => Location::Repository((*root).to_owned()),
             ["outside", ""] => Location::Outside,
-            ["failed", error] => Location::Failed((*error).to_owned()),
+            ["failed", error] => Location::Failed(decoded_failure(error)),
             torn => panic!("a torn location {torn:?}"),
         })
         .collect()

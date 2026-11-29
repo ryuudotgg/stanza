@@ -5,18 +5,18 @@ use crate::engine::rules::Rule;
 use crate::engine::types::{
     Braces, FileFindings, FileResult, Finding, Fixed, Located, Mode, compare_in_file,
 };
+use crate::failure::{Cause, Failure};
 use crate::files::{Changed, is_generated_header};
 use crate::languages::{BraceRule, Settings, source_entry};
-use crate::os::reason;
 use crate::panic::catch_panic;
 use crate::write::write_fixed;
 
-pub type Decoded = Result<String, String>;
+pub type Decoded = Result<String, Cause>;
 
 const BOM: char = '\u{feff}';
 
 pub fn decode(bytes: Vec<u8>) -> Decoded {
-    String::from_utf8(bytes).map_err(|_| "not valid UTF-8, left untouched".to_owned())
+    String::from_utf8(bytes).map_err(|_| Cause::TextNotUtf8)
 }
 
 pub fn without_mark(text: &str) -> &str {
@@ -61,7 +61,7 @@ pub fn format_text(
 pub fn read_text(path: &str) -> Decoded {
     match fs::read(path) {
         Ok(bytes) => decode(bytes),
-        Err(error) => Err(format!("cannot read: {}", reason(&error))),
+        Err(error) => Err(Cause::TextUnread(error.into())),
     }
 }
 
@@ -127,6 +127,7 @@ impl Formatted {
 #[derive(Default)]
 pub struct Outcome {
     pub findings: FileFindings,
+    pub failure: Option<Failure>,
     pub failed: bool,
     pub generated: bool,
     pub kept: Option<String>,
@@ -136,6 +137,19 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    fn unformatted(output: String, failure: Failure, unread: Unread) -> Self {
+        Outcome {
+            findings: FileFindings {
+                path: output,
+                findings: Vec::new(),
+            },
+            failure: Some(failure),
+            failed: true,
+            unread,
+            ..Outcome::default()
+        }
+    }
+
     pub(crate) fn failure(path: String, rule: Rule, message: String, unread: Unread) -> Self {
         let finding = Finding {
             line: 1,
@@ -188,8 +202,8 @@ pub fn format_file(input: Input, run: &Run) -> Outcome {
 
     let result = match caught {
         Err(panic) => return crashed(output, &panic, unread),
-        Ok(Err(message)) => {
-            return Outcome::failure(output, Rule::Parse, message.clone(), unread);
+        Ok(Err(cause)) => {
+            return Outcome::unformatted(output, Failure::found(&path, cause.clone()), unread);
         }
         Ok(Ok(None)) => {
             return Outcome {
@@ -212,15 +226,16 @@ pub fn format_file(input: Input, run: &Run) -> Outcome {
         None => None,
     };
 
-    let mut findings = result.findings;
+    let findings = result.findings;
     let mut failed = result.parse_error;
     let mut kept = None;
     let mut rewritten = None;
+    let mut failure = None;
     if let (Some(fixed), Ok(read)) = (fixed, &text) {
         if !run.write {
             kept = Some(fixed);
         } else if let Some(unwritten) = write_fixed(&path, &fixed, read) {
-            findings.push(unwritten);
+            failure = Some(Failure::found(&path, unwritten));
             failed = true;
         } else {
             rewritten = Some(output.clone());
@@ -232,36 +247,13 @@ pub fn format_file(input: Input, run: &Run) -> Outcome {
             path: output,
             findings,
         },
+        failure,
         failed,
         kept,
         rewritten,
         unread,
         ..Outcome::default()
     }
-}
-
-pub fn merge_outcomes(outcomes: Vec<Outcome>) -> Formatted {
-    let mut files = Vec::new();
-    let mut merged = Formatted::default();
-    for outcome in outcomes {
-        files.push(outcome.findings);
-        merged.failed |= outcome.failed;
-        merged.checked += usize::from(!outcome.generated);
-        merged.generated += usize::from(outcome.generated);
-        merged.rewritten.extend(outcome.rewritten);
-        merged.unread.braces.extend(outcome.unread.braces);
-        merged.unread.width.extend(outcome.unread.width);
-        merged.crashed.extend(outcome.crashed);
-    }
-
-    Formatted {
-        findings: Findings::new(files),
-        ..merged
-    }
-}
-
-pub fn format_inputs(inputs: impl Iterator<Item = Input>, run: &Run) -> Formatted {
-    merge_outcomes(inputs.map(|input| format_file(input, run)).collect())
 }
 
 pub fn hard_linked(path: &str, run: &Run) -> bool {
@@ -271,6 +263,7 @@ pub fn hard_linked(path: &str, run: &Run) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::failure::merge_outcomes;
     use crate::cli::printed;
     use crate::testing::docs::{PANIC, PATH, at_page_origin, before_summary, output_fence};
 
@@ -420,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_utf8_is_a_parse_finding() {
+    fn invalid_utf8_is_a_failure_value() {
         let input = Input {
             path: "a.ts".to_owned(),
             output: "a.ts".to_owned(),
@@ -436,12 +429,10 @@ mod tests {
 
         let outcome = format_file(input, &run);
         assert!(outcome.failed);
-        let findings: Vec<(Rule, &str)> = outcome
-            .findings
-            .located()
-            .map(|located| (located.finding.rule, located.finding.message.as_str()))
-            .collect();
-
-        assert_eq!(findings, [(Rule::Parse, "not valid UTF-8, left untouched")]);
+        assert!(outcome.findings.findings.is_empty());
+        assert_eq!(
+            outcome.failure,
+            Some(Failure::found("a.ts", Cause::TextNotUtf8))
+        );
     }
 }

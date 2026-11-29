@@ -11,6 +11,7 @@ mod cli;
 mod dev;
 mod directories;
 mod engine;
+mod failure;
 mod files;
 mod format;
 #[cfg(fuzzing)]

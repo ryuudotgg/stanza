@@ -3,9 +3,10 @@ use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 
 use super::Program;
+use super::failure::invalid_name;
 use super::usage::did_you_mean;
 use crate::engine::types::{Braces, Mode};
-use crate::paths::{invalid_name, quoted, shown};
+use crate::paths::{quoted, shown};
 
 struct Grammar {
     flags: &'static [&'static str],

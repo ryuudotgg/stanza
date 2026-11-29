@@ -110,10 +110,6 @@ pub fn shown(path: &str) -> Cow<'_, str> {
     }
 }
 
-pub fn invalid_name(name: &[u8]) -> String {
-    format!("name is not valid UTF-8: {}", quoted(name))
-}
-
 pub fn relative_bytes(from: &str, path: &[u8]) -> Vec<u8> {
     let valid = match std::str::from_utf8(path) {
         Ok(path) => return relative(from, path).into_bytes(),

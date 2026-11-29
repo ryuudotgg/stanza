@@ -3,6 +3,7 @@ use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 
 use super::{INHERITED, Location, directory, initialized, shown};
+use crate::failure::{GitFailure, GitResult};
 use crate::paths::join;
 use crate::testing::scratch::Scratch;
 
@@ -160,7 +161,13 @@ fn a_mounted_filesystem_stops_discovery_where_git_stops() {
 
     let located = INHERITED.expect(&volume.start(), 1);
     assert!(
-        matches!(&located, Location::Failed(error) if error.contains("not a git repository")),
+        matches!(
+            &located,
+            Location::Failed(GitFailure {
+                result: GitResult::Exited { said: Some(said), .. },
+                ..
+            }) if said.contains("not a git repository")
+        ),
         "{located:?}"
     );
 }

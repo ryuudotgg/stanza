@@ -1,5 +1,6 @@
 mod args;
 mod explain;
+pub(crate) mod failure;
 mod hook;
 mod io;
 mod look;
@@ -13,9 +14,9 @@ use std::os::unix::ffi::OsStrExt;
 use crate::engine::rules::RULES;
 use crate::os::reason;
 use crate::panic::catch_panic;
-use crate::paths::invalid_name;
 use args::Source;
 use explain::run_explain;
+use failure::invalid_name;
 use hook::{HookExit, run_hook};
 use io::{Lost, Tone, Unwritten};
 use run::{run_changed, run_paths, run_staged, run_stdin};

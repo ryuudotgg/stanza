@@ -1,7 +1,5 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 
 use indexmap::IndexMap;
 
@@ -13,24 +11,7 @@ use crate::engine::rules::RULES;
 use crate::engine::types::{Braces, Finding, Located, Mode};
 use crate::files::{EmptyReason, StagedFile};
 use crate::format::{Findings, Formatted, Unread};
-use crate::paths::{invalid_name, relative, relative_bytes, shown};
-
-pub(crate) fn invalid_lines(cwd: Option<&str>, names: &[PathBuf]) -> Vec<String> {
-    let mut printed: Vec<Vec<u8>> = names
-        .iter()
-        .map(|path| {
-            let bytes = path.as_os_str().as_bytes();
-            match cwd {
-                Some(cwd) => relative_bytes(cwd, bytes),
-                None => bytes.to_vec(),
-            }
-        })
-        .collect();
-
-    printed.sort();
-    printed.dedup();
-    printed.iter().map(|bytes| invalid_name(bytes)).collect()
-}
+use crate::paths::{relative, shown};
 
 pub(crate) fn printed_path(path: &str, cwd: Option<&str>) -> String {
     match cwd.map(|cwd| relative(cwd, path)) {
@@ -500,7 +481,6 @@ mod tests {
     use super::*;
     use crate::engine::rules::Rule;
     use crate::engine::types::{FileFindings, Finding, compare_in_file};
-    use std::ffi::OsStr;
 
     fn outcome(checked: usize, rewritten: usize, files: &[(&str, &[Rule])]) -> Formatted {
         let files = files
@@ -687,24 +667,6 @@ mod tests {
             [format!(
                 "cannot tell whether {files} enforces braces, so braces stay; pass --braces or --no-braces to settle it"
             )]
-        );
-    }
-
-    #[test]
-    fn not_utf8_names_print_in_the_byte_order_of_the_printed_path() {
-        let name = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
-        let names = [
-            name(b"/repo/web/b\xff.ts"),
-            name(b"/repo/zzz/a\xff.ts"),
-            name(b"/repo/web/b\xff.ts"),
-        ];
-
-        assert_eq!(
-            invalid_lines(Some("/repo/web"), &names),
-            [
-                "name is not valid UTF-8: \"../zzz/a\\377.ts\"",
-                "name is not valid UTF-8: \"b\\377.ts\"",
-            ]
         );
     }
 

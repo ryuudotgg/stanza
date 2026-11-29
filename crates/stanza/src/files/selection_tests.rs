@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::failure::{GitResult, OsError};
 
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
@@ -116,7 +117,7 @@ fn git(dir: &str, args: &[&str]) {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Selected {
     files: Vec<String>,
-    errors: Vec<String>,
+    failures: Vec<Failure>,
     submodules: Vec<String>,
     opted_out: bool,
 }
@@ -147,22 +148,22 @@ fn selection(cwd: &str, paths: &[&str], keep_generated: bool) -> Selected {
     let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
     let PathSelection {
         files,
-        errors,
+        failures,
         submodules,
         opted_out,
         ..
-    } = cold(|| collect_files(&paths, cwd, keep_generated, &mut Repositories::new(None)));
+    } = cold(|| collect_files(&paths, cwd, keep_generated, &mut Repositories::default()));
 
     Selected {
         files,
-        errors,
+        failures,
         submodules,
         opted_out,
     }
 }
 
 fn stdin(cwd: &str, input: &str) -> StdinTarget {
-    cold(|| stdin_target(input, cwd, &mut Repositories::new(None)))
+    cold(|| stdin_target(input, cwd, &mut Repositories::default()))
 }
 
 const EXCLUDED: StdinTarget = StdinTarget::Skip(SkipReason::Excluded);
@@ -586,9 +587,18 @@ fn a_broken_git_index_is_an_error_not_an_empty_selection() {
     assert_eq!(
         select(&tree.root, &["."]),
         Selected {
-            errors: vec![format!(
-                "git ls-files failed in {}: fatal: .git/index: index file smaller than expected",
-                tree.root
+            failures: vec![Failure::found(
+                &tree.root,
+                Cause::Git(GitFailure {
+                    subcommand: "ls-files".to_owned(),
+                    dir: tree.root.clone(),
+                    result: GitResult::Exited {
+                        code: 128,
+                        said: Some(
+                            "fatal: .git/index: index file smaller than expected".to_owned()
+                        ),
+                    },
+                }),
             )],
             ..Selected::default()
         }
@@ -774,7 +784,10 @@ fn an_unreadable_ignore_file_becomes_a_collection_error() {
         select(&tree.root, &[&tree.root]),
         Selected {
             files: vec![tree.at("keep.ts")],
-            errors: vec!["cannot read .gitignore: is a directory".to_owned()],
+            failures: vec![Failure::ignore_file(
+                tree.at(".gitignore"),
+                Cause::Unreadable(OsError::os(libc::EISDIR)),
+            )],
             ..Selected::default()
         }
     );

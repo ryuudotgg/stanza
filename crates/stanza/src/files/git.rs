@@ -6,9 +6,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{
-    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
-};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::thread::{self, JoinHandle};
@@ -16,8 +14,9 @@ use std::thread::{self, JoinHandle};
 use super::changed::PreparedListing;
 use super::discovery::{self, Discovered, has_git_marker};
 use super::index::{IndexCopy, PrivateIndex, RootIndex};
-use crate::os::{access, reason};
-use crate::paths::{join, relative, resolve};
+use crate::failure::{GitFailure, GitReply, GitResult};
+use crate::os::access;
+use crate::paths::{join, resolve};
 use crate::signals;
 
 static HAS_GIT: LazyLock<bool> = LazyLock::new(|| {
@@ -125,16 +124,12 @@ pub(super) struct GitOutput {
     pub(super) warnings: String,
 }
 
-fn failure_reason(stderr: &str, status: ExitStatus) -> String {
+fn first_said(stderr: &str) -> Option<String> {
     stderr
         .split('\n')
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| match status.code() {
-            Some(code) => format!("exit {code}"),
-            None => format!("killed by signal {}", status.signal().unwrap_or_default()),
-        })
 }
 
 fn subcommand<'a>(args: &[&'a str]) -> &'a str {
@@ -273,33 +268,22 @@ fn spawn_git(cwd: &str, args: &[&str], env: &GitEnv, stdin: Stdio) -> io::Result
     signals::spawn_unblocked(|| command.spawn())
 }
 
-#[derive(Debug)]
-pub(super) enum GitError {
-    Spawn(String),
-    Failed(String),
-    Usage(String),
-}
-
-impl GitError {
-    pub(super) fn message(self) -> String {
-        match self {
-            GitError::Spawn(message) | GitError::Failed(message) | GitError::Usage(message) => {
-                message
-            }
-        }
+fn git_failure(dir: &str, args: &[&str], result: GitResult) -> GitFailure {
+    GitFailure {
+        subcommand: subcommand(args).to_owned(),
+        dir: dir.to_owned(),
+        result,
     }
 }
 
-const USAGE_EXIT: i32 = 129;
-
 fn finished(
-    place: &str,
+    dir: &str,
     args: &[&str],
     env: &GitEnv,
     output: io::Result<Output>,
-) -> Result<GitOutput, GitError> {
-    let failed = |reason: String| format!("git {} failed{place}: {reason}", subcommand(args));
-    let output = output.map_err(|error| GitError::Spawn(failed(reason(&error))))?;
+) -> Result<GitOutput, GitFailure> {
+    let failed = |result| git_failure(dir, args, result);
+    let output = output.map_err(|error| failed(GitResult::Broke(error.into())))?;
     let stderr = decoded(&output.stderr);
     if output.status.success() {
         return Ok(GitOutput {
@@ -308,17 +292,18 @@ fn finished(
         });
     }
 
-    let reason = failure_reason(&stderr, output.status);
-    let reason = match env {
-        GitEnv::WorktreeDiff(Some(index)) => index.named_as_git(reason),
-        _ => reason,
-    };
+    let said = first_said(&stderr).map(|said| match env {
+        GitEnv::WorktreeDiff(Some(index)) => index.named_as_git(said),
+        _ => said,
+    });
 
-    if output.status.code() == Some(USAGE_EXIT) {
-        return Err(GitError::Usage(failed(reason)));
-    }
-
-    Err(GitError::Failed(failed(reason)))
+    Err(failed(match output.status.code() {
+        Some(code) => GitResult::Exited { code, said },
+        None => GitResult::Killed {
+            signal: output.status.signal().unwrap_or_default(),
+            said,
+        },
+    }))
 }
 
 pub(super) fn git_succeeds(cwd: &str, args: &[&str]) -> bool {
@@ -424,11 +409,11 @@ pub(super) fn nul_names(bytes: &[u8]) -> Names<'_> {
     names
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Location {
     Repository(String),
     Outside,
-    Failed(String),
+    Failed(GitFailure),
 }
 
 pub(super) struct GitVariable {
@@ -443,7 +428,7 @@ pub(super) struct GitVariables {
 
 struct Prefetched {
     env: GitEnv,
-    result: Result<GitOutput, GitError>,
+    result: Result<GitOutput, GitFailure>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,27 +506,24 @@ pub(super) struct RootState {
 }
 
 pub struct Repositories {
-    shown_from: Option<String>,
     pub(super) environment: InheritedEnvironment,
     pub(super) roots: HashMap<String, RootState>,
     located: HashMap<String, Location>,
     predicted: HashMap<String, Location>,
-    directory_listings: HashMap<String, Rc<Result<GitOutput, String>>>,
+    directory_listings: HashMap<String, Rc<Result<GitOutput, GitFailure>>>,
     prefetched: HashMap<(String, Vec<String>), Prefetched>,
     pub(super) listings: Vec<Rc<PreparedListing>>,
 }
 
-impl Repositories {
-    pub fn new(shown_from: Option<&str>) -> Self {
-        Self::in_environment(shown_from, InheritedEnvironment::of(std::env::vars_os()))
+impl Default for Repositories {
+    fn default() -> Self {
+        Self::in_environment(InheritedEnvironment::of(std::env::vars_os()))
     }
+}
 
-    pub(super) fn in_environment(
-        shown_from: Option<&str>,
-        environment: InheritedEnvironment,
-    ) -> Self {
+impl Repositories {
+    pub(super) fn in_environment(environment: InheritedEnvironment) -> Self {
         Repositories {
-            shown_from: shown_from.map(str::to_owned),
             environment,
             roots: HashMap::new(),
             located: HashMap::new(),
@@ -560,26 +542,13 @@ impl Repositories {
         self.roots.get(root)?.variables.as_deref()
     }
 
-    fn place(&self, dir: &str) -> String {
-        let Some(base) = &self.shown_from else {
-            return format!(" in {dir}");
-        };
-
-        let shown = relative(base, dir);
-        if shown.is_empty() {
-            String::new()
-        } else {
-            format!(" in {shown}")
-        }
-    }
-
     pub(super) fn git(
         &mut self,
         cwd: &str,
         args: &[&str],
         stdin: Option<&[u8]>,
         env: &GitEnv,
-    ) -> Result<GitOutput, GitError> {
+    ) -> Result<GitOutput, GitFailure> {
         if stdin.is_none() && !self.prefetched.is_empty() {
             let key = (
                 cwd.to_owned(),
@@ -614,10 +583,10 @@ impl Repositories {
             }
         });
 
-        finished(&self.place(cwd), args, env, output)
+        finished(cwd, args, env, output)
     }
 
-    pub(super) fn run(&mut self, call: &GitCall) -> Result<GitOutput, GitError> {
+    pub(super) fn run(&mut self, call: &GitCall) -> Result<GitOutput, GitFailure> {
         self.git(&call.cwd, &call.argv(), None, &call.env)
     }
 
@@ -627,17 +596,15 @@ impl Repositories {
         cwd: &str,
         args: &[&str],
         stdin: &[u8],
-        read: impl FnOnce(&mut BufReader<ChildStdout>) -> io::Result<Result<T, String>>,
-    ) -> Result<Result<T, String>, GitError> {
+        read: impl FnOnce(&mut BufReader<ChildStdout>) -> io::Result<Result<T, GitReply>>,
+    ) -> Result<Result<T, GitReply>, GitFailure> {
         let result = spawn_git(cwd, args, &GitEnv::Inherited, Stdio::piped())
             .and_then(|child| read_child(child, stdin, read));
 
-        let (output, parsed) = match result {
-            Ok((output, parsed)) => (Ok(output), parsed),
-            Err(error) => (Err(error), Err(String::new())),
-        };
+        let (output, parsed) =
+            result.map_err(|error| git_failure(cwd, args, GitResult::Broke(error.into())))?;
 
-        finished(&self.place(cwd), args, &GitEnv::Inherited, output)?;
+        finished(cwd, args, &GitEnv::Inherited, Ok(output))?;
         Ok(parsed)
     }
 
@@ -678,7 +645,7 @@ impl Repositories {
         }
 
         match result {
-            Err(error) if has_git_marker(dir) => Location::Failed(error.message()),
+            Err(error) if has_git_marker(dir) => Location::Failed(error),
             _ => Location::Outside,
         }
     }
@@ -721,8 +688,7 @@ impl Repositories {
                 continue;
             }
 
-            let place = self.place(&call.cwd);
-            let result = finished(&place, &call.argv(), &call.env, output);
+            let result = finished(&call.cwd, &call.argv(), &call.env, output);
             if index < unread.len() {
                 let variables = Rc::new(parsed_variables(result));
                 self.root_mut(&call.cwd).variables = Some(variables);
@@ -771,7 +737,7 @@ impl Repositories {
         calls
     }
 
-    pub(super) fn directory_listing(&mut self, dir: &str) -> Rc<Result<GitOutput, String>> {
+    pub(super) fn directory_listing(&mut self, dir: &str) -> Rc<Result<GitOutput, GitFailure>> {
         // git translates the warning naming a directory it cannot open, and only its C locale text is matched.
         let args = [
             "ls-files",
@@ -787,9 +753,7 @@ impl Repositories {
             return known.clone();
         }
 
-        let listing = self
-            .git(dir, &args, None, &GitEnv::CLocale)
-            .map_err(GitError::message);
+        let listing = self.git(dir, &args, None, &GitEnv::CLocale);
 
         let listing = Rc::new(listing);
         self.directory_listings
@@ -880,7 +844,7 @@ fn variables_call(root: &str) -> GitCall {
     }
 }
 
-pub(super) fn parsed_variables(result: Result<GitOutput, GitError>) -> GitVariables {
+pub(super) fn parsed_variables(result: Result<GitOutput, GitFailure>) -> GitVariables {
     let (readable, text) = match result {
         Ok(result) => (result.warnings.is_empty(), decoded_owned(result.output)),
         Err(_) => (false, String::new()),
@@ -912,6 +876,7 @@ mod locate_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::failure::OsError;
     use crate::files::discovery::git_dirs;
     use crate::os::realpath;
     use crate::testing::scratch::{Scratch, authored_git, git};
@@ -951,45 +916,62 @@ mod tests {
             "diff",
             "--no-such-flag",
         ];
-        let Err(message) = Repositories::new(None)
-            .git(root.path(), &args, None, &GitEnv::Inherited)
-            .map_err(GitError::message)
+        let Err(failure) =
+            Repositories::default().git(root.path(), &args, None, &GitEnv::Inherited)
         else {
             panic!("git diff --no-such-flag succeeded");
         };
 
+        assert_eq!(
+            (failure.subcommand.as_str(), failure.dir.as_str()),
+            ("diff", root.path())
+        );
         assert!(
-            message.starts_with(&format!("git diff failed in {}: ", root.path())),
-            "{message}"
+            matches!(
+                failure.result,
+                GitResult::Exited {
+                    code: 129,
+                    said: Some(_)
+                }
+            ),
+            "{failure:?}"
         );
 
         let spawn = finished(
-            " in /repo",
+            "/repo",
             &args,
             &GitEnv::Inherited,
             Err(io::Error::other("no git")),
         );
-        let Err(message) = spawn.map_err(GitError::message) else {
-            unreachable!();
-        };
 
-        assert_eq!(message, "git diff failed in /repo: no git");
+        assert_eq!(
+            spawn.err(),
+            Some(GitFailure {
+                subcommand: "diff".to_owned(),
+                dir: "/repo".to_owned(),
+                result: GitResult::Broke(io::Error::other("no git").into()),
+            })
+        );
     }
 
     #[test]
     fn a_git_killed_by_a_signal_names_the_signal() {
         let root = Scratch::new("git");
         let args = ["-c", "alias.die=!kill -9 $PPID", "die"];
-        let Err(message) = Repositories::new(None)
+        let failure = Repositories::default()
             .git(root.path(), &args, None, &GitEnv::Inherited)
-            .map_err(GitError::message)
-        else {
-            panic!("git die succeeded");
-        };
+            .err();
 
         assert_eq!(
-            message,
-            format!("git die failed in {}: killed by signal 9", root.path())
+            failure,
+            Some(GitFailure {
+                subcommand: "die".to_owned(),
+                dir: root.path().to_owned(),
+                result: GitResult::Killed {
+                    signal: 9,
+                    said: None,
+                },
+            })
         );
     }
 
@@ -1004,18 +986,19 @@ mod tests {
             );
 
             let args = ["-c", alias.as_str(), "flood"];
-            let refused = |call: &dyn Fn(&mut Repositories) -> Result<(), GitError>| {
+            let refused = |call: &dyn Fn(&mut Repositories) -> Result<(), GitFailure>| {
                 let _ = fs::remove_file(&pid_file);
                 REFUSED_WRITER.set(Some(libc::EAGAIN));
-                let result = call(&mut Repositories::new(Some(root.path())));
+                let result = call(&mut Repositories::default());
                 REFUSED_WRITER.set(None);
-                let Err(GitError::Spawn(message)) = result else {
-                    panic!("git flood exiting {exit} did not fail to start a thread");
-                };
-
                 assert_eq!(
-                    message,
-                    "git flood failed: resource temporarily unavailable"
+                    result.err(),
+                    Some(GitFailure {
+                        subcommand: "flood".to_owned(),
+                        dir: root.path().to_owned(),
+                        result: GitResult::Broke(OsError::os(libc::EAGAIN)),
+                    }),
+                    "git flood exiting {exit} did not fail to start a thread"
                 );
 
                 let pid: libc::pid_t = fs::read_to_string(&pid_file)
@@ -1115,7 +1098,7 @@ mod tests {
             let listed = listed_submodule_paths(root.path(), &listed_by(root.path(), &["--list"]));
             assert_eq!(listed, expected, "{shown:?}");
             assert_eq!(
-                *Repositories::new(None).submodule_paths(root.path()),
+                *Repositories::default().submodule_paths(root.path()),
                 expected,
                 "{shown:?}"
             );
@@ -1124,14 +1107,14 @@ mod tests {
         let broken_after = b"[submodule \"a\"]\n\tpath = ok\n[bad\n";
         fs::write(join(root.path(), ".gitmodules"), broken_after).unwrap();
         assert!(
-            Repositories::new(None)
+            Repositories::default()
                 .submodule_paths(root.path())
                 .is_empty()
         );
 
         fs::remove_file(join(root.path(), ".gitmodules")).unwrap();
         assert!(
-            Repositories::new(None)
+            Repositories::default()
                 .submodule_paths(root.path())
                 .is_empty()
         );
@@ -1150,13 +1133,13 @@ mod tests {
     #[test]
     fn a_location_holds_for_the_rest_of_the_invocation() {
         let root = Scratch::new("git");
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         assert_eq!(repositories.locate(root.path()), Location::Outside);
 
         git(root.path(), &["init", "-q"]);
         assert_eq!(repositories.locate(root.path()), Location::Outside);
         assert_eq!(
-            Repositories::new(None).locate(root.path()),
+            Repositories::default().locate(root.path()),
             Location::Repository(root.path().to_owned())
         );
     }
@@ -1384,7 +1367,7 @@ mod tests {
     fn a_prefetched_answer_serves_one_identical_call() {
         let root = Scratch::new("git");
         git(root.path(), &["init", "-q"]);
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         repositories.prefetch(
             &[root.path()],
             vec![call(root.path(), &["rev-parse", "--git-dir"])],
@@ -1412,8 +1395,8 @@ mod tests {
                     &GitEnv::Inherited
                 )
                 .map(|result| result.output)
-                .map_err(GitError::message),
-            Ok(b".git\n".to_vec())
+                .ok(),
+            Some(b".git\n".to_vec())
         );
 
         assert!(repositories.prefetched.is_empty());
@@ -1424,7 +1407,7 @@ mod tests {
         let root = Scratch::new("git");
         git(root.path(), &["init", "-q"]);
         let args = ["hash-object", "--stdin"];
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         repositories.prefetch(&[root.path()], vec![call(root.path(), &args)]);
 
         let hashed = |repositories: &mut Repositories, stdin: Option<&[u8]>| {
@@ -1432,8 +1415,8 @@ mod tests {
             decoded(&result.expect("git hash-object runs").output)
         };
 
-        let empty = hashed(&mut Repositories::new(None), None);
-        let written = hashed(&mut Repositories::new(None), Some(b"x"));
+        let empty = hashed(&mut Repositories::default(), None);
+        let written = hashed(&mut Repositories::default(), Some(b"x"));
         assert_ne!(empty, written);
 
         assert_eq!(hashed(&mut repositories, Some(b"x")), written);
@@ -1447,7 +1430,7 @@ mod tests {
         let root = Scratch::new("git");
         git(root.path(), &["init", "-q"]);
         let args = ["-c", "alias.locale=!printf %s \"$LC_ALL\"", "locale"];
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         repositories.prefetch(&[root.path()], vec![call(root.path(), &args)]);
 
         let result = repositories.git(root.path(), &args, None, &GitEnv::CLocale);
@@ -1466,7 +1449,7 @@ mod tests {
     fn a_directory_in_no_repository_is_known_outside_without_git() {
         let root = Scratch::new("git");
         let user = unsafe { libc::geteuid() };
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         assert_eq!(
             repositories.known_location(root.path(), user),
             Some(Location::Outside)
@@ -1481,7 +1464,7 @@ mod tests {
         let root = Scratch::new("git");
         git(root.path(), &["init", "-q"]);
         let user = unsafe { libc::geteuid() };
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         assert_eq!(
             repositories.known_location(root.path(), user),
             Some(Location::Repository(root.path().to_owned()))
@@ -1500,7 +1483,7 @@ mod tests {
         );
 
         let user = unsafe { libc::geteuid() };
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         assert_eq!(
             repositories.known_location(&worktree, user),
             Some(Location::Repository(worktree.clone()))
@@ -1547,7 +1530,7 @@ mod tests {
             let toplevel = git_toplevel(&inner);
             assert_eq!(toplevel.as_bytes(), root.as_bytes());
             assert_eq!(
-                Repositories::new(None).known_location(&inner, user),
+                Repositories::default().known_location(&inner, user),
                 Some(Location::Repository(toplevel))
             );
         }
@@ -1582,7 +1565,7 @@ mod tests {
         for worktree in [linked, separate, absolute] {
             assert_eq!(git_toplevel(&worktree), worktree);
             assert_eq!(
-                Repositories::new(None).known_location(&worktree, user),
+                Repositories::default().known_location(&worktree, user),
                 Some(Location::Repository(worktree.clone()))
             );
         }
@@ -1595,7 +1578,7 @@ mod tests {
             let scratch = Scratch::new("git");
             let root = join(scratch.path(), name);
             committed_repository(&root);
-            assert_eq!(Repositories::new(None).known_location(&root, user), None);
+            assert_eq!(Repositories::default().known_location(&root, user), None);
 
             let separate = join(scratch.path(), "work");
             let git_dir = join(scratch.path(), &format!("{name}-git"));
@@ -1604,7 +1587,7 @@ mod tests {
                 &["init", "-q", "--separate-git-dir", &git_dir, &separate],
             );
             assert_eq!(
-                Repositories::new(None).known_location(&separate, user),
+                Repositories::default().known_location(&separate, user),
                 None
             );
 
@@ -1613,7 +1596,7 @@ mod tests {
             let linked = join(scratch.path(), "linked");
             git(&plain, &["worktree", "add", "-q", "--detach", &linked]);
             assert_eq!(
-                Repositories::new(None).known_location(&linked, user),
+                Repositories::default().known_location(&linked, user),
                 Some(Location::Repository(linked.clone()))
             );
 
@@ -1624,7 +1607,7 @@ mod tests {
                 format!("{common}\n"),
             )
             .unwrap();
-            assert_eq!(Repositories::new(None).known_location(&linked, user), None);
+            assert_eq!(Repositories::default().known_location(&linked, user), None);
         }
     }
 
@@ -1755,7 +1738,7 @@ mod tests {
         let root = realpath(scratch.path()).unwrap();
         committed_repository(&root);
         let located = |variables: &[(&str, &str)]| {
-            Repositories::in_environment(None, inherited(variables)).known_location(&root, user)
+            Repositories::in_environment(inherited(variables)).known_location(&root, user)
         };
 
         assert_eq!(located(&[]), Some(Location::Repository(root.clone())));
@@ -1840,7 +1823,7 @@ mod tests {
         ];
 
         for (name, environment, trigger, filled) in triggers {
-            let mut repositories = Repositories::in_environment(None, environment);
+            let mut repositories = Repositories::in_environment(environment);
             for _ in 0..2 {
                 trigger(&mut repositories, root.path());
                 assert_eq!(repositories.filled(root.path()), filled, "{name}");
@@ -1853,7 +1836,7 @@ mod tests {
         }
 
         let outside = Scratch::new("git");
-        let mut repositories = Repositories::in_environment(None, unset);
+        let mut repositories = Repositories::in_environment(unset);
         assert!(!repositories.tracks_all(outside.path(), &["a.ts".to_owned()]));
         assert!(matches!(
             repositories.roots[outside.path()].index,
@@ -1867,7 +1850,7 @@ mod tests {
         git(predicted.path(), &["init", "-q"]);
         let located = Scratch::new("git");
         git(located.path(), &["init", "-q"]);
-        let mut repositories = Repositories::in_environment(None, InheritedEnvironment::UNSET);
+        let mut repositories = Repositories::in_environment(InheritedEnvironment::UNSET);
         assert_eq!(
             repositories.predict(predicted.path()),
             Location::Repository(predicted.path().to_owned())
@@ -1887,7 +1870,7 @@ mod tests {
         let root = Scratch::new("git");
         git(root.path(), &["init", "-q"]);
         let mut repositories =
-            Repositories::in_environment(None, inherited(&[("GIT_CONFIG_COUNT", "0")]));
+            Repositories::in_environment(inherited(&[("GIT_CONFIG_COUNT", "0")]));
         assert_eq!(
             repositories.locate(root.path()),
             Location::Repository(root.path().to_owned())
@@ -1898,7 +1881,7 @@ mod tests {
         fs::create_dir(&worktree).unwrap();
         git(root.path(), &["config", "core.worktree", &worktree]);
 
-        let mut repositories = Repositories::in_environment(None, InheritedEnvironment::UNSET);
+        let mut repositories = Repositories::in_environment(InheritedEnvironment::UNSET);
         assert_eq!(
             repositories.locate(root.path()),
             Location::Repository(worktree.clone())
