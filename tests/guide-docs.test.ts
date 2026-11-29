@@ -164,6 +164,44 @@ test("the Lefthook example runs the command the Git hook execs", () => {
   expect(lefthook["pre-commit"].commands.stanza.run).toBe(execed!);
 });
 
+const packageCommands = {
+  Husky: {
+    npm: [
+      "npm install --save-dev husky",
+      "npx husky init",
+      'echo "stanza --check --staged" > .husky/pre-commit',
+    ],
+    Bun: [
+      "bun add -d husky",
+      "bunx husky init",
+      'echo "stanza --check --staged" > .husky/pre-commit',
+    ],
+  },
+  Lefthook: {
+    npm: ["npm install --save-dev lefthook", "npx lefthook install"],
+    Bun: ["bun add -d lefthook", "bunx lefthook install"],
+  },
+};
+
+test("the Husky and Lefthook tabs give npm and Bun commands", () => {
+  const text = page("/guides/pre-commit").processed;
+  for (const [tab, expected] of Object.entries(packageCommands)) {
+    const body = tabBody(text, tab);
+    expect(body.match(/<CodeBlockTabs\b/g), `${tab} tab groups`).toHaveLength(1);
+
+    const blocks = body.matchAll(
+      /<CodeBlockTab value="([^"]+)">\n[ \t]*```sh\n([\s\S]*?)\n[ \t]*```/g,
+    );
+
+    const commands = [...blocks].map(([, manager, lines]) => [
+      manager,
+      lines!.split("\n").map((line) => line.trim()),
+    ]);
+
+    expect(commands, tab).toEqual(Object.entries(expected));
+  }
+});
+
 const isolatedGit = {
   ...process.env,
   GIT_CONFIG_GLOBAL: "/dev/null",
