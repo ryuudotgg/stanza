@@ -3,7 +3,15 @@ import { chmodSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "
 import { dirname, join, resolve } from "node:path";
 import catalog from "../docs/lib/catalog.json";
 import { pages } from "./docs-pages.ts";
-import { fence, page, rawTableAfter, row, section, tableAfter } from "./docs-support.ts";
+import {
+  fence,
+  outputFences,
+  page,
+  rawTableAfter,
+  row,
+  section,
+  tableAfter,
+} from "./docs-support.ts";
 import {
   batch,
   findingRow,
@@ -20,6 +28,9 @@ import {
 const { flags, usage, extensions } = catalog;
 const docsRoot = join(import.meta.dir, "..", "docs", "content", "docs");
 const examplePath = "src/load.ts";
+const fences = outputFences();
+const asRoot = process.getuid?.() === 0;
+
 function example(url: string, title = examplePath): Buffer {
   const { raw, path } = page(url);
   const included = new RegExp(
@@ -102,10 +113,18 @@ test("the output page prints the finding stanza prints", () => {
 
   const checked = run({ cwd, stdin }, "--check", "--stdin", examplePath);
   expect(checked.code).toBe(1);
-  expect(fence(page(url).processed, "Finding")).toBe(checked.stdout.trimEnd());
+  fences.text(url, "Finding", checked.stdout);
 
   const json = run({ cwd, stdin }, "--check", "--json", "--stdin", examplePath);
-  expect(JSON.parse(fence(page(url).processed, "--json"))).toEqual(JSON.parse(json.stdout));
+  fences.json(url, "--json", json.stdout);
+});
+
+test("the output page prints the finding for a file nested too deep", () => {
+  const stdin = Buffer.from(`const x = ${"[".repeat(10010)}0${"]".repeat(10010)};\n`);
+  const checked = run({ cwd: scratch("reference"), stdin }, "--check", "--stdin", examplePath);
+  expect(checked.code).toBe(2);
+  expect(checked.stderr).toBe("");
+  fences.text("/reference/output", "Nested Too Deep", checked.stdout);
 });
 
 test("the output page prints the summary a check of the example ends with", () => {
@@ -116,7 +135,7 @@ test("the output page prints the summary a check of the example ends with", () =
 
   const checked = run({ cwd }, "--check", examplePath);
   expect(checked.code).toBe(1);
-  expect(fence(page(url).processed, "Summary")).toBe(checked.stderr.trimEnd());
+  fences.text(url, "Summary", checked.stderr);
 });
 
 test("every finding the output page shows reads as a finding row", () => {
@@ -137,7 +156,7 @@ test("the explain page prints what explain prints", () => {
 
   const explained = run({ cwd }, "explain", `${examplePath}:5`);
   expect(explained.code).toBe(0);
-  expect(fence(page(url).processed, "Output")).toBe(explained.stdout.trimEnd());
+  fences.text(url, "Output", explained.stdout);
   expect(page(url).processed).toContain(`\`stanza explain ${examplePath}:5\``);
 });
 
@@ -149,7 +168,7 @@ test("the explain page prints the wall explain prints", () => {
 
   const explained = run({ cwd }, "explain", "src/boot.ts:2");
   expect(explained.code).toBe(0);
-  expect(fence(page(url).processed, "Wall Output")).toBe(explained.stdout.trimEnd());
+  fences.text(url, "Wall Output", explained.stdout);
   expect(page(url).processed).toContain("`stanza explain src/boot.ts:2`");
   const exits = section(url, "Exit Status").split("\n");
   expect(exits.filter((line) => line.startsWith("| 1 ")).map(row)).toEqual([
@@ -178,7 +197,7 @@ test("the hook protocol page prints the reason the Stop hook gives", () => {
 function stderrFence(url: string, title: string, result: ReturnType<typeof run>, code: number) {
   expect(result.stdout).toBe("");
   expect(result.code).toBe(code);
-  expect(`${fence(page(url).processed, title)}\n`).toBe(result.stderr);
+  fences.text(url, title, result.stderr);
 }
 
 test("the CLI page prints the lines stanza prints for a usage error", () => {
@@ -195,6 +214,26 @@ test("the File Selection page prints the lines stanza prints for a submodule and
 });
 
 const braced = "if (a) {\n  b();\n}\n";
+
+test("the File Selection page prints the lines stanza prints for an empty selection", () => {
+  const cwd = scratchGitRepository({
+    files: { ".gitignore": "ignored\n", "a.gen.ts": braced, "ignored/a.ts": braced },
+  });
+
+  const result = run({ cwd }, "--check", "a.gen.ts", "ignored");
+  stderrFence("/reference/file-selection", "Empty Selection", result, 0);
+});
+
+test("the File Selection page prints the line stanza prints for a nested repository", () => {
+  const cwd = scratchGitRepository();
+  const inner = join(cwd, "inner");
+  mkdirSync(inner);
+  git(inner, "init", "-q");
+  writeFileSync(join(inner, "a.ts"), braced);
+
+  const result = run({ cwd }, "--check", ".");
+  stderrFence("/reference/file-selection", "Nested Repository", result, 0);
+});
 
 function findingsOf(stdout: string): [string, string][] {
   return JSON.parse(stdout).map((finding: { path: string; rule: string }) => [
@@ -298,7 +337,7 @@ test("the CLI page's -h prints what --help prints", () => {
   expect(short.stdout).not.toBe("");
 });
 
-test.skipIf(process.getuid?.() === 0)(
+test.skipIf(asRoot)(
   "the File Selection page prints the line stanza prints for a folder it cannot open",
   () => {
     const cwd = scratch("reference");
@@ -338,7 +377,7 @@ test("the output reference quotes the width warning and its fallback", () => {
 
   const [warning] = checked.stderr.split("\n");
   expect(warnings).toContain('```text title="Width Warning"\n');
-  expect(fence(warnings, "Width Warning")).toBe(warning!);
+  fences.text("/reference/output", "Width Warning", `${warning}\n`);
   expect(checked.stderr).toBe(
     "stanza: cannot read the line width from .oxfmtrc.json, so the next source sets it\nchecked 1 file, no findings\n",
   );
@@ -404,7 +443,7 @@ test("the explain reference quotes the beyond-EOF error under exit 2", () => {
   expect(explained.stdout).toBe("");
 
   expect(status).toContain('```text title="Beyond End of File"\n');
-  expect(`${fence(status, "Beyond End of File")}\n`).toBe(explained.stderr);
+  fences.text("/reference/explain", "Beyond End of File", explained.stderr);
   expect(status).toContain("`stanza explain a.ts:99`");
   expect(tableAfter(status, ["exit", "meaning"]).find(([exit]) => exit === "2")?.[1]).toContain(
     "a line beyond the end of the file",
@@ -468,4 +507,33 @@ test("the output page states the stream each stdin mode writes to", () => {
     ["`--fix --stdin`", "the fixed text", "findings"],
     ["`--check --stdin`", "findings", "warnings only"],
   ]);
+});
+
+test("the output page prints the JSON entry for stdin it cannot format", () => {
+  const stdin = Buffer.from("# notes\n");
+  const fixed = run({ cwd: scratch("reference"), stdin }, "--fix", "--json", "--stdin", "notes.md");
+  expect(fixed.code).toBe(2);
+  expect(fixed.stdout).toBe("# notes\n");
+  fences.json("/reference/output", "Stdin Failure", fixed.stderr);
+});
+
+const faultFences = [
+  "Changed File",
+  "Possibly Truncated File",
+  "Internal Error",
+  "Internal Error on Stderr",
+  "Internal Error Outside a File",
+  "Worker Warning",
+  "Unwritable Output",
+].map((title): [string, string] => ["/reference/output", title]);
+
+const lockedFolderFence: [string, string][] = asRoot
+  ? [["/reference/file-selection", "Unreadable Folder"]]
+  : [];
+
+test("every titled output fence on the reference pages has a run or is a fault fence", () => {
+  fences.expectComplete(
+    ["/reference/output", "/reference/file-selection", "/reference/explain"],
+    [...faultFences, ...lockedFolderFence],
+  );
 });

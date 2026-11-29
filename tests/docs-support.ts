@@ -16,11 +16,15 @@ export function section(url: string, heading: string): string {
   return content!;
 }
 
+const titledFenceOpening = /^\s*```(\S*).*?(?<![\w-])title=(?:"([^"]*)"|'([^']*)')/;
+function titledOpening(line: string): { lang: string; title: string } | undefined {
+  const match = titledFenceOpening.exec(line);
+  return match ? { lang: match[1]!, title: (match[2] ?? match[3])! } : undefined;
+}
+
 export function fence(text: string, title: string): string {
   const lines = text.split("\n");
-  const opening = lines.findIndex(
-    (line) => /^\s*```/.test(line) && line.includes(`title="${title}"`),
-  );
+  const opening = lines.findIndex((line) => titledOpening(line)?.title === title);
 
   expect(opening, `no code block titled ${title}`).toBeGreaterThanOrEqual(0);
 
@@ -35,6 +39,64 @@ export function fence(text: string, title: string): string {
     .slice(opening + 1, closing)
     .map((line) => (line.startsWith(indentation) ? line.slice(indentation.length) : line))
     .join("\n");
+}
+
+function fenceKey(url: string, title: string): string {
+  return `${url}: ${title}`;
+}
+
+function duplicates(keys: string[]): string[] {
+  return [...new Set(keys.filter((key, index) => keys.indexOf(key) !== index))];
+}
+
+export function outputFences() {
+  const compared = new Set<string>();
+
+  return {
+    text(url: string, title: string, printed: string): void {
+      const key = fenceKey(url, title);
+      expect(`${fence(page(url).processed, title)}\n`, key).toBe(printed);
+      compared.add(key);
+    },
+
+    json(url: string, title: string, printed: string): void {
+      const key = fenceKey(url, title);
+      expect(JSON.parse(fence(page(url).processed, title)), key).toEqual(JSON.parse(printed));
+      compared.add(key);
+    },
+
+    expectComplete(urls: string[], unrun: [url: string, title: string][] = []): void {
+      const titled = urls.flatMap((url) =>
+        page(url)
+          .processed.split("\n")
+          .flatMap((line) => {
+            const opening = titledOpening(line);
+            return opening ? [{ lang: opening.lang, key: fenceKey(url, opening.title) }] : [];
+          }),
+      );
+
+      const keys = titled
+        .filter(({ lang }) => lang === "text" || lang === "json")
+        .map(({ key }) => key);
+
+      const unrunKeys = unrun.map(([url, title]) => fenceKey(url, title));
+      expect(duplicates(titled.map(({ key }) => key)), "titled fences named twice").toEqual([]);
+      expect(
+        unrunKeys.filter((key) => !keys.includes(key)),
+        "unrun fences not found",
+      ).toEqual([]);
+
+      expect(
+        unrunKeys.filter((key) => compared.has(key)),
+        "unrun fences compared with a run",
+      ).toEqual([]);
+
+      expect(
+        keys.filter((key) => !compared.has(key) && !unrunKeys.includes(key)),
+        "titled output fences compared with no run",
+      ).toEqual([]);
+    },
+  };
 }
 
 export function openingFence(text: string): string {
