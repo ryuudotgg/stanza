@@ -165,3 +165,6 @@ fn resolved_cwd<'a>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::printed;

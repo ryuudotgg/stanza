@@ -181,6 +181,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::cli::printed;
+    use crate::format::{Outcome, merge_outcomes};
+    use crate::testing::docs::{before_summary, output_fence};
 
     #[test]
     fn a_worker_that_fails_to_start_names_the_count_and_the_reason() {
@@ -189,6 +192,15 @@ mod tests {
             unstarted_warning(3, 2, &error),
             "1 of 3 worker threads failed to start, so the run went on without them: resource temporarily unavailable"
         );
+    }
+
+    #[test]
+    fn fault_docs_worker_warning() {
+        let error = io::Error::from_raw_os_error(libc::EAGAIN);
+        let warning = unstarted_warning(3, 1, &error);
+        let (stdout, stderr) = printed(&merge_outcomes(vec![Outcome::default()]), Some(warning));
+        assert_eq!(stdout, "");
+        assert_eq!(before_summary(&stderr), output_fence("Worker Warning"));
     }
 
     #[test]
