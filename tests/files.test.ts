@@ -1554,10 +1554,11 @@ test("--changed without git exits 2 naming git", () => {
 
   const root = join(import.meta.dir, "..");
   const changed = run({ cwd: root, env }, "--check", "--changed");
-
-  expect(changed.code).toBe(2);
-  expect(changed.stderr.split("\n")).toEqual([expect.stringContaining("git"), ""]);
-  expect(changed.stderr).not.toContain("at ");
+  expect(changed).toEqual({
+    code: 2,
+    stdout: "",
+    stderr: "stanza: --changed needs git, which was not found on PATH\n",
+  });
 
   const staged = run({ cwd: root, env }, "--check", "--staged");
   expect(staged).toEqual({
