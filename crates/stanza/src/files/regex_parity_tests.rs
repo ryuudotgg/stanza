@@ -131,7 +131,7 @@ fn script_files(root: &Path) -> Vec<PathBuf> {
         "--exclude-standard",
     ];
 
-    let listed = Repositories::new(None)
+    let listed = Repositories::default()
         .git(&root.to_string_lossy(), &args, None, &GitEnv::Inherited)
         .expect("git lists the files");
 
@@ -235,7 +235,7 @@ fn unopened_directory_warnings() -> Vec<String> {
     }
 
     let git = |args: &[&str]| {
-        Repositories::new(None)
+        Repositories::default()
             .git(scratch.path(), args, None, &GitEnv::CLocale)
             .expect("git runs in the scratch repository")
     };

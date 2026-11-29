@@ -1,13 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexSet;
 use serde::Serialize;
 
 use super::args::HookFlags;
-use super::report::{invalid_lines, printed_path, warn_crashed, warn_unread};
+use super::failure::{Spelling, invalid_lines, lines, sentence};
+use super::report::{printed_path, warn_crashed, warn_unread};
 use super::run::{Sources, format_files};
 use super::{Io, Program};
 use crate::engine::types::Mode;
+use crate::failure::Failure;
 use crate::files::{
     Caller, Changed, Location, Repositories, Targets, collect_changed, lands_within, locate_changed,
 };
@@ -111,15 +113,27 @@ fn select_changed(
         (None, None) => return (Vec::new(), HashMap::new(), false),
     };
 
-    let mut repositories = Repositories::new(cwd);
+    let spelling = Spelling::new(None, cwd);
+    let mut repositories = Repositories::default();
     let mut files = Vec::new();
     let mut changed_lines = HashMap::new();
     let mut failed = false;
+    let mut told = HashSet::new();
     let located = locate_changed(targets, Caller::Hook, hunks, &mut repositories);
     for (location, kept) in located
         .into_iter()
         .filter(|(location, _)| *location != Location::Outside)
     {
+        if let Location::Failed(error) = location {
+            let line = sentence(&Failure::bare(error.into()), &spelling);
+            if told.insert(line.clone()) {
+                io.error(Program::Hook, line);
+            }
+
+            failed = true;
+            continue;
+        }
+
         let collected = match collect_changed(
             location,
             &mut repositories,
@@ -128,14 +142,15 @@ fn select_changed(
             hunks,
         ) {
             Ok(collected) => collected,
-            Err(error) => {
-                io.error(Program::Hook, error);
+            Err(failure) => {
+                io.error(Program::Hook, sentence(&failure, &spelling));
                 failed = true;
                 continue;
             }
         };
 
-        for line in &collected.errors {
+        let errors = lines(&collected.failures, &spelling);
+        for line in &errors {
             io.error(Program::Hook, line);
         }
 
@@ -143,7 +158,7 @@ fn select_changed(
             io.error(Program::Hook, line);
         }
 
-        failed |= !collected.errors.is_empty() || !collected.non_utf8_names.is_empty();
+        failed |= !errors.is_empty() || !collected.non_utf8_names.is_empty();
         files.extend(collected.files);
         changed_lines.extend(collected.changed_lines);
     }
@@ -218,5 +233,51 @@ pub(crate) fn run_hook(flags: &HookFlags, io: &mut Io) -> HookExit {
             io.error(Program::Hook, error);
             HookExit::Failed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::tests::test_io;
+    use crate::testing::scratch::Scratch;
+
+    #[test]
+    fn a_failed_repository_reached_through_two_spellings_is_told_once() {
+        let scratch = Scratch::new("hook-failed-twice");
+        let root = scratch.join("r");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(scratch.join("r/.git"), "gitdir: /nonexistent\n").unwrap();
+        std::fs::write(scratch.join("r/x.ts"), "x;\n").unwrap();
+        std::fs::write(scratch.join("r/y.ts"), "y;\n").unwrap();
+
+        let written: IndexSet<String> = [format!("{root}/x.ts"), format!("{root}/./y.ts")]
+            .into_iter()
+            .collect();
+
+        let groups = locate_changed(
+            Targets::Written(&written),
+            Caller::Hook,
+            false,
+            &mut Repositories::default(),
+        );
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert!(
+            groups
+                .iter()
+                .all(|(location, _)| matches!(location, Location::Failed(_)))
+        );
+
+        let (mut io, _, stderr) = test_io();
+        let (files, _, failed) = select_changed(Some(&root), Some(&written), false, &mut io);
+        let told = stderr.take_text();
+
+        assert!(failed);
+        assert!(files.is_empty());
+        assert_eq!(told.lines().count(), 1, "{told}");
+        assert!(
+            told.starts_with("stanza hook: git rev-parse failed: "),
+            "{told}"
+        );
     }
 }

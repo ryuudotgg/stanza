@@ -11,14 +11,14 @@ use super::attributes::{
 };
 use super::diff::{Changed, diff_changes, diff_sections};
 use super::git::{
-    GitCall, GitEnv, GitError, GitOutput, Location, Repositories, decoded, decoded_owned,
-    git_succeeds, has_git, nul_names, submodules_call,
+    GitCall, GitEnv, GitOutput, Location, Repositories, decoded, decoded_owned, git_succeeds,
+    has_git, nul_names, submodules_call,
 };
 use super::{
-    Failure, FolderLinks, PathSelection, Unresolved, failure_lines, file_realpath, missing,
-    non_utf8_candidates, non_utf8_files, opted_in_folder, sorted, unread_by_git, unreadable_entry,
-    unresolved, within,
+    FolderLinks, PathSelection, Unresolved, file_realpath, missing, non_utf8_candidates,
+    non_utf8_files, opted_in_folder, sorted, unread_by_git, unreadable_entry, within,
 };
+use crate::failure::{Cause, Failure, GitFailure, GitReply, Listing};
 use crate::languages::{Candidacy, candidacy, prunes};
 use crate::os::realpath;
 use crate::paths::{dirname, relative, resolve};
@@ -30,9 +30,9 @@ const HUNK_DIFF_BUDGET: usize = 16 * 1024;
 
 const HUNK_ATTRIBUTES: [&str; 3] = ["linguist-generated", "stanza", "filter"];
 
-fn git_errors(error: String) -> PathSelection {
+fn git_errors(cause: Cause) -> PathSelection {
     PathSelection {
-        errors: vec![error],
+        failures: vec![Failure::bare(cause)],
         ..PathSelection::default()
     }
 }
@@ -91,7 +91,7 @@ fn diff_lines(
     paths: &[&str],
     env: &GitEnv,
     budget: usize,
-) -> Result<Vec<Changed>, GitError> {
+) -> Result<Vec<Changed>, Cause> {
     let mut lines = vec![Changed::default(); paths.len()];
     for batch in batches(paths, budget) {
         let changed = diff_batch(
@@ -117,7 +117,7 @@ fn diff_batch(
     pathspecs: &[&str],
     selected: usize,
     env: &GitEnv,
-) -> Result<Vec<Changed>, GitError> {
+) -> Result<Vec<Changed>, Cause> {
     let mut args = vec![
         "-c",
         "diff.suppressBlankEmpty=false",
@@ -139,9 +139,7 @@ fn diff_batch(
     let text = decoded_owned(output);
     let sections = diff_sections(&text);
     if sections.len() != selected {
-        return Err(GitError::Failed(
-            "git diff section count differs from the changed file count".to_owned(),
-        ));
+        return Err(Cause::Reply(GitReply::DiffSections));
     }
 
     Ok(sections
@@ -230,7 +228,7 @@ fn listing_calls(
     caller: Caller,
     hunks: bool,
 ) -> Rc<PreparedListing> {
-    let cli = matches!(caller, Caller::Cli(_));
+    let cli = matches!(caller, Caller::Cli);
     let prepared = repositories.listings.iter().find(|listing| {
         listing.root == root
             && listing.cli == cli
@@ -290,8 +288,8 @@ fn listing_calls(
 }
 
 #[derive(Clone, Copy)]
-pub enum Caller<'a> {
-    Cli(&'a str),
+pub enum Caller {
+    Cli,
     Hook,
 }
 
@@ -314,25 +312,20 @@ impl Resolved<'_> {
             Resolved::Written(written) => written,
         };
 
-        let mut found: IndexMap<String, (Location, IndexSet<String>)> = IndexMap::new();
+        let mut found: IndexMap<Location, IndexSet<String>> = IndexMap::new();
         for (dir, real) in written {
             let location = locate(dir);
-            let key = match &location {
+            match &location {
                 Location::Outside => continue,
                 Location::Repository(root) if !within(root, real) => continue,
-                Location::Repository(root) => root.clone(),
-                Location::Failed(error) => error.clone(),
-            };
+                _ => {}
+            }
 
-            found
-                .entry(key)
-                .or_insert_with(|| (location, IndexSet::new()))
-                .1
-                .insert(real.clone());
+            found.entry(location).or_default().insert(real.clone());
         }
 
         found
-            .into_values()
+            .into_iter()
             .map(|(location, kept)| (location, Some(kept)))
             .collect()
     }
@@ -401,7 +394,7 @@ struct Listed {
 fn list_names(
     repositories: &mut Repositories,
     listing: &PreparedListing,
-) -> Result<Listed, Vec<String>> {
+) -> Result<Listed, Vec<GitFailure>> {
     let (diff, untracked) = match &listing.names {
         NameCalls::Changed { diff, untracked } => (diff, untracked),
         NameCalls::Indexed(indexed) => {
@@ -412,7 +405,7 @@ fn list_names(
                     whole,
                     diffs_head: false,
                 })
-                .map_err(|error| vec![error.message()]);
+                .map_err(|error| vec![error]);
         }
     };
 
@@ -428,7 +421,7 @@ fn list_names(
                 None,
                 &GitEnv::Inherited,
             )
-            .map_err(|error| vec![error.message()])?;
+            .map_err(|error| vec![error])?;
 
         changed = repositories.run(&fallback(&CACHED, GitEnv::Inherited));
     }
@@ -445,11 +438,7 @@ fn list_names(
             whole,
             diffs_head: born,
         }),
-        (changed, whole) => Err([changed.err(), whole.err()]
-            .into_iter()
-            .flatten()
-            .map(GitError::message)
-            .collect()),
+        (changed, whole) => Err([changed.err(), whole.err()].into_iter().flatten().collect()),
     }
 }
 
@@ -459,7 +448,7 @@ pub fn collect_changed(
     written: Option<&IndexSet<String>>,
     caller: Caller,
     hunks: bool,
-) -> Result<PathSelection, String> {
+) -> Result<PathSelection, Failure> {
     collect_resolving(
         location,
         repositories,
@@ -477,42 +466,37 @@ fn collect_resolving(
     caller: Caller,
     hunks: bool,
     real_file: impl Fn(&str) -> Result<String, Unresolved>,
-) -> Result<PathSelection, String> {
+) -> Result<PathSelection, Failure> {
     if !has_git() {
-        return Ok(git_errors(
-            "--changed needs git, which was not found on PATH".to_owned(),
-        ));
+        return Ok(git_errors(Cause::NoGit(Listing::Changed)));
     }
 
     let root = match location {
         Location::Repository(root) => root,
-        Location::Failed(error) => return Ok(git_errors(error)),
-        Location::Outside => return Ok(git_errors("not inside a git repository".to_owned())),
+        Location::Failed(error) => return Ok(git_errors(error.into())),
+        Location::Outside => return Ok(git_errors(Cause::NoRepository)),
     };
 
-    let shown_from = match caller {
-        Caller::Cli(cwd) => Some(cwd),
-        Caller::Hook => None,
-    };
-
-    let real_root = realpath(&root).map_err(|error| unresolved(shown_from, &root, &error))?;
+    let real_root =
+        realpath(&root).map_err(|error| Failure::found(&root, Cause::Unreadable(error.into())))?;
     let listing = listing_calls(repositories, &root, &real_root, written, caller, hunks);
     let listed = match list_names(repositories, &listing) {
         Ok(listed) => listed,
         Err(errors) => {
             return Ok(PathSelection {
-                errors: super::unique(errors),
+                failures: errors
+                    .into_iter()
+                    .map(|error| Failure::bare(error.into()))
+                    .collect(),
                 ..PathSelection::default()
             });
         }
     };
 
     let mut failures = match caller {
-        Caller::Cli(cwd) => {
-            unread_by_git(&listed.whole.warnings, &root, &root, &root, cwd, |below| {
-                prunes(below) && !opted_in_folder(repositories, &root, &resolve(&root, below))
-            })
-        }
+        Caller::Cli => unread_by_git(&listed.whole.warnings, &root, &root, &root, |below| {
+            prunes(below) && !opted_in_folder(repositories, &root, &resolve(&root, below))
+        }),
         Caller::Hook => Vec::new(),
     };
 
@@ -536,7 +520,7 @@ fn collect_resolving(
         ) {
             Ok(sorted) => sorted.kept,
             Err(error) => {
-                failures.push(Failure::new(root.clone(), error));
+                failures.push(Failure::root(&root, error.into()));
                 Vec::new()
             }
         }
@@ -592,11 +576,11 @@ fn collect_resolving(
             (Ok(meta), _) if meta.is_file() => match (real_file(&path), caller) {
                 (Ok(real), _) if within(&real_root, &real) => files.push(path, candidacy),
                 (Ok(_), _) => {}
-                (Err(unresolved), Caller::Cli(cwd)) => failures.push(unresolved.failure(cwd)),
-                (Err(unresolved), Caller::Hook) => return Err(unresolved.line(None)),
+                (Err(unresolved), Caller::Cli) => failures.push(unresolved.failure()),
+                (Err(unresolved), Caller::Hook) => return Err(unresolved.failure()),
             },
-            (Err(error), Caller::Cli(cwd)) if !missing(&error) => {
-                failures.push(unreadable_entry(cwd, &path, &error));
+            (Err(error), Caller::Cli) if !missing(&error) => {
+                failures.push(unreadable_entry(&path, error));
             }
             _ => {}
         }
@@ -622,7 +606,7 @@ fn collect_resolving(
     let attributes =
         match repositories.read_attributes(&files.all(), &root, names, Source::Worktree) {
             Ok(attributes) => attributes,
-            Err(error) => return Ok(git_errors(error)),
+            Err(error) => return Ok(git_errors(error.into())),
         };
 
     let (files, _) = attributes.drop_excluded(&root, files);
@@ -660,17 +644,17 @@ fn collect_resolving(
                     .map(|name| resolve(&root, name))
                     .zip(lines),
             ),
-            Err(GitError::Spawn(error)) => return Err(error),
-            Err(GitError::Failed(error) | GitError::Usage(error)) => {
-                return Ok(git_errors(error));
+            Err(Cause::Git(error)) if error.broke() => {
+                return Err(Failure::bare(error.into()));
             }
+            Err(cause) => return Ok(git_errors(cause)),
         }
     }
 
     Ok(PathSelection {
         files: sorted(files),
         non_utf8_names,
-        errors: failure_lines(failures),
+        failures,
         submodules: sorted(skipped),
         changed_lines,
         ..PathSelection::default()
@@ -696,7 +680,7 @@ fn read_blobs(
     repositories: &mut Repositories,
     root: &str,
     ids: &[&str],
-) -> Result<Vec<Vec<u8>>, String> {
+) -> Result<Vec<Vec<u8>>, Cause> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -705,17 +689,17 @@ fn read_blobs(
     repositories
         .git_read(root, &["cat-file", "--batch"], input.as_bytes(), |reply| {
             plain_blobs(reply, ids)
-        })
-        .map_err(GitError::message)?
+        })?
+        .map_err(Cause::Reply)
 }
 
-type Framed = io::Result<Result<Vec<Vec<u8>>, String>>;
+type Framed = io::Result<Result<Vec<Vec<u8>>, GitReply>>;
 
 fn plain_blobs(reply: &mut impl BufRead, ids: &[&str]) -> Framed {
     let mut blobs = Vec::with_capacity(ids.len());
     let mut header = Vec::new();
     for id in ids {
-        let unreadable = || Ok(Err(format!("git cat-file cannot read blob {id}")));
+        let unreadable = || Ok(Err(GitReply::BlobUnread((*id).to_owned())));
         header.clear();
         reply.read_until(b'\n', &mut header)?;
         let Some(line) = header.strip_suffix(b"\n") else {
@@ -753,19 +737,19 @@ fn read_filtered_blob(
     tree: Option<&str>,
     name: &str,
     id: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Cause> {
     let source = attr_source(tree);
     let named = format!("--path={name}");
     let mut args: Vec<&str> = source.iter().map(String::as_str).collect();
     args.extend(["cat-file", "--filters", &named, id]);
     match repositories.git(root, &args, None, &GitEnv::Inherited) {
         Ok(read) => Ok(read.output),
-        Err(GitError::Usage(_)) if source.is_some() => Err(ATTR_SOURCE_UNSUPPORTED.to_owned()),
-        Err(error) => Err(error.message()),
+        Err(error) if error.usage() && source.is_some() => {
+            Err(Cause::Reply(GitReply::AttrSourceUnsupported(error)))
+        }
+        Err(error) => Err(error.into()),
     }
 }
-
-const ATTR_SOURCE_UNSUPPORTED: &str = "git cat-file failed: --attr-source is unsupported; staged files whose conversion attributes differ from the working tree need git 2.41 or later";
 
 // cat-file --batch reads one line per blob, strips a trailing CR, and skips the whitespace before the path.
 fn batchable(name: &str) -> bool {
@@ -784,12 +768,12 @@ fn read_filtered_batch(
     root: &str,
     tree: Option<&str>,
     requests: &[(&str, &str)],
-) -> Result<Vec<Vec<u8>>, String> {
+) -> Option<Vec<Vec<u8>>> {
     let Some((first, _)) = requests.first() else {
-        return Ok(Vec::new());
+        return Some(Vec::new());
     };
 
-    let sentinel = sentinel(first.len()).map_err(|error| error.to_string())?;
+    let sentinel = sentinel(first.len()).ok()?;
     let input: String = requests
         .iter()
         .map(|(id, name)| format!("{id} {name}\n{sentinel}\n"))
@@ -800,24 +784,29 @@ fn read_filtered_batch(
     args.extend(["cat-file", "--batch", "--filters"]);
     repositories
         .git_read(root, &args, input.as_bytes(), |reply| {
-            filtered_blobs(reply, requests, &sentinel)
+            filtered_blobs(reply, requests, &sentinel).map(Ok)
         })
-        .map_err(GitError::message)?
+        .ok()?
+        .ok()
+        .flatten()
 }
 
-fn filtered_blobs(reply: &mut impl BufRead, requests: &[(&str, &str)], sentinel: &str) -> Framed {
+fn filtered_blobs(
+    reply: &mut impl BufRead,
+    requests: &[(&str, &str)],
+    sentinel: &str,
+) -> io::Result<Option<Vec<Vec<u8>>>> {
     let close = format!("\n{sentinel} missing\n");
     let mut blobs = Vec::with_capacity(requests.len());
     let mut header = Vec::new();
     for (id, _) in requests {
-        let unreadable = || Ok(Err(format!("git cat-file cannot read blob {id}")));
         header.clear();
         reply.read_until(b'\n', &mut header)?;
         let Some(stored) = header
             .strip_prefix(format!("{id} blob ").as_bytes())
             .and_then(|after| after.strip_suffix(b"\n"))
         else {
-            return unreadable();
+            return Ok(None);
         };
 
         let stored: usize = decoded(stored).parse().unwrap_or_default();
@@ -825,7 +814,7 @@ fn filtered_blobs(reply: &mut impl BufRead, requests: &[(&str, &str)], sentinel:
         let _ = blob.try_reserve_exact(stored.saturating_add(close.len()));
         while !blob.ends_with(close.as_bytes()) {
             if reply.read_until(b'\n', &mut blob)? == 0 {
-                return unreadable();
+                return Ok(None);
             }
         }
 
@@ -835,12 +824,10 @@ fn filtered_blobs(reply: &mut impl BufRead, requests: &[(&str, &str)], sentinel:
     }
 
     if !reply.fill_buf()?.is_empty() {
-        return Ok(Err(
-            "git cat-file printed more than the blobs it was asked for".to_owned(),
-        ));
+        return Ok(None);
     }
 
-    Ok(Ok(blobs))
+    Ok(Some(blobs))
 }
 
 fn read_filtered_blobs<'a>(
@@ -849,7 +836,7 @@ fn read_filtered_blobs<'a>(
     tree: Option<&str>,
     blobs: &[(&'a str, &'a str)],
     own_process: impl Fn(&str) -> bool,
-) -> Result<Vec<(&'a str, Vec<u8>)>, String> {
+) -> Result<Vec<(&'a str, Vec<u8>)>, Failure> {
     let named: Vec<(&str, &str, String)> = blobs
         .iter()
         .map(|&(path, id)| (path, id, relative(root, path)))
@@ -866,18 +853,17 @@ fn read_filtered_blobs<'a>(
 
     let mut read = Vec::new();
     let unread = match read_filtered_batch(repositories, root, tree, &requests) {
-        Ok(contents) => {
+        Some(contents) => {
             read.extend(batched.iter().map(|(path, ..)| *path).zip(contents));
             single
         }
-        Err(_) => named.iter().collect(),
+        None => named.iter().collect(),
     };
 
     for (path, id, name) in unread {
-        read.push((
-            *path,
-            read_filtered_blob(repositories, root, tree, name, id)?,
-        ));
+        let blob = read_filtered_blob(repositories, root, tree, name, id)
+            .map_err(|cause| Failure::found(path, cause))?;
+        read.push((*path, blob));
     }
 
     Ok(read)
@@ -887,15 +873,15 @@ pub fn collect_staged(
     cwd: &str,
     repositories: &mut Repositories,
     hunks: bool,
-) -> Result<Staged, String> {
+) -> Result<Staged, Failure> {
     if !has_git() {
-        return Err("--staged needs git, which was not found on PATH".to_owned());
+        return Err(Failure::bare(Cause::NoGit(Listing::Staged)));
     }
 
     let root = match repositories.locate(cwd) {
         Location::Repository(root) => root,
-        Location::Failed(error) => return Err(error),
-        Location::Outside => return Err("not inside a git repository".to_owned()),
+        Location::Failed(error) => return Err(Failure::bare(error.into())),
+        Location::Outside => return Err(Failure::bare(Cause::NoRepository)),
     };
 
     let range = ["--cached", "--diff-filter=ACMT"];
@@ -903,8 +889,7 @@ pub fn collect_staged(
     args.extend(range);
     args.extend(["--raw", "-z", "--no-renames", "--no-abbrev"]);
     let diff = repositories
-        .git(&root, &args, None, &GitEnv::Inherited)
-        .map_err(GitError::message)?
+        .git(&root, &args, None, &GitEnv::Inherited)?
         .output;
 
     let items: Vec<&[u8]> = diff
@@ -997,8 +982,7 @@ pub fn collect_staged(
             &edited,
             &GitEnv::NoDiffOpts,
             HUNK_DIFF_BUDGET,
-        )
-        .map_err(GitError::message)?;
+        )?;
         lines_of.extend(edited.iter().map(|name| resolve(&root, name)).zip(lines));
     }
 
@@ -1009,8 +993,7 @@ pub fn collect_staged(
             &["diff", "--name-only", "-z", "--no-renames"],
             None,
             &diff_env,
-        )
-        .map_err(GitError::message)?
+        )?
         .output;
     let dirty: HashSet<String> = nul_names(&unstaged)
         .names
@@ -1138,6 +1121,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::failure::{GitResult, OsError};
     use crate::format::decode;
     use crate::testing::scratch::{Scratch, authored_git, commit, git};
 
@@ -1163,16 +1147,21 @@ mod tests {
         std::fs::write(&index, &bytes[..12]).unwrap();
 
         let location = Location::Repository(linked.clone());
-        let mut repositories = Repositories::new(Some(&root));
-        let errors = collect_changed(location, &mut repositories, None, Caller::Cli(&root), false)
+        let mut repositories = Repositories::default();
+        let failures = collect_changed(location, &mut repositories, None, Caller::Cli, false)
             .unwrap()
-            .errors;
+            .failures;
 
         assert_eq!(
-            errors[0],
-            format!(
-                "git diff failed in ../linked: fatal: {index}: index file smaller than expected"
-            )
+            failures[0],
+            Failure::bare(Cause::Git(GitFailure {
+                subcommand: "diff".to_owned(),
+                dir: linked.clone(),
+                result: GitResult::Exited {
+                    code: 128,
+                    said: Some(format!("fatal: {index}: index file smaller than expected")),
+                },
+            }))
         );
     }
 
@@ -1207,11 +1196,11 @@ mod tests {
         std::fs::write(path("keep.ts"), "export const a = 2;\n").unwrap();
 
         let location = Location::Repository(root.clone());
-        let mut repositories = Repositories::new(Some(&root));
+        let mut repositories = Repositories::default();
         let selected =
-            collect_changed(location, &mut repositories, None, Caller::Cli(&root), true).unwrap();
+            collect_changed(location, &mut repositories, None, Caller::Cli, true).unwrap();
 
-        assert!(selected.errors.is_empty(), "{:?}", selected.errors);
+        assert!(selected.failures.is_empty(), "{:?}", selected.failures);
         assert_eq!(selected.files, [path("doc.ts"), path("keep.ts")]);
         assert!(selected.changed_lines.contains_key(&path("keep.ts")));
     }
@@ -1250,9 +1239,9 @@ mod tests {
             let location = Location::Repository(root.clone());
             let selected = collect_resolving(
                 location,
-                &mut Repositories::new(Some(&root)),
+                &mut Repositories::default(),
                 None,
-                Caller::Cli(&root),
+                Caller::Cli,
                 hunks,
                 denied,
             )
@@ -1260,15 +1249,18 @@ mod tests {
 
             assert_eq!(selected.files, [path("good.ts")], "hunks={hunks}");
             assert_eq!(
-                selected.errors,
-                ["cannot read bad.ts: permission denied"],
+                selected.failures,
+                [Failure::found(
+                    path("bad.ts"),
+                    Cause::Unreadable(OsError::os(libc::EACCES))
+                )],
                 "hunks={hunks}"
             );
         }
     }
 
     fn groups(targets: Targets) -> Vec<(Location, Option<Vec<String>>)> {
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         locate_changed(targets, Caller::Hook, false, &mut repositories)
             .into_iter()
             .map(|(location, kept)| (location, kept.map(|kept| kept.into_iter().collect())))
@@ -1360,9 +1352,9 @@ mod tests {
         let location = Location::Repository(root.clone());
         let selected = collect_resolving(
             location,
-            &mut Repositories::new(Some(&root)),
+            &mut Repositories::default(),
             None,
-            Caller::Cli(&root),
+            Caller::Cli,
             false,
             counted,
         )
@@ -1435,13 +1427,13 @@ mod tests {
                     .iter()
                     .zip(names)
                     .map(|((_, id), name)| {
-                        read_filtered_blob(&mut Repositories::new(None), &root, tree, name, id)
+                        read_filtered_blob(&mut Repositories::default(), &root, tree, name, id)
                             .unwrap()
                     })
                     .collect();
 
                 let batched: HashMap<&str, Vec<u8>> =
-                    read_filtered_blobs(&mut Repositories::new(None), &root, tree, &blobs, |_| {
+                    read_filtered_blobs(&mut Repositories::default(), &root, tree, &blobs, |_| {
                         false
                     })
                     .unwrap()
@@ -1449,7 +1441,7 @@ mod tests {
                     .collect();
 
                 let framed_reads =
-                    read_filtered_batch(&mut Repositories::new(None), &root, tree, &framed)
+                    read_filtered_batch(&mut Repositories::default(), &root, tree, &framed)
                         .unwrap();
                 let framed_singles: Vec<&Vec<u8>> = singles
                     .iter()
@@ -1502,7 +1494,7 @@ mod tests {
 
             let diff = |budget| {
                 diff_lines(
-                    &mut Repositories::new(None),
+                    &mut Repositories::default(),
                     &root,
                     &["HEAD"],
                     &names,
@@ -1638,13 +1630,13 @@ mod tests {
             let location = Location::Repository(root.clone());
             let selected = collect_changed(
                 location,
-                &mut Repositories::new(None),
+                &mut Repositories::default(),
                 None,
-                Caller::Cli(&root),
+                Caller::Cli,
                 hunks,
             )
             .unwrap();
-            assert!(selected.errors.is_empty(), "{:?}", selected.errors);
+            assert!(selected.failures.is_empty(), "{:?}", selected.failures);
             selected.files
         };
 
@@ -1726,14 +1718,14 @@ mod tests {
         let location = Location::Repository(root.clone());
         let selected = collect_changed(
             location,
-            &mut Repositories::new(None),
+            &mut Repositories::default(),
             None,
-            Caller::Cli(&root),
+            Caller::Cli,
             true,
         )
         .unwrap();
 
-        assert!(selected.errors.is_empty(), "{:?}", selected.errors);
+        assert!(selected.failures.is_empty(), "{:?}", selected.failures);
         assert!(selected.files.is_empty(), "{:?}", selected.files);
         assert_eq!(selected.submodules, [format!("{root}/sub")]);
         assert!(state() == before, ".git changed");
@@ -1742,16 +1734,16 @@ mod tests {
         assert!(state() != before, "git diff left .git alone too");
     }
 
-    fn held_once(reply: &[u8], contents: &[Vec<u8>], read: impl Fn(&mut &[u8]) -> Framed) {
+    fn held_once(reply: &[u8], contents: &[Vec<u8>], read: impl Fn(&mut &[u8]) -> Vec<Vec<u8>>) {
         let peak = crate::allocations::peak_bytes(|| {
-            let blobs = read(&mut &reply[..]).unwrap().unwrap();
+            let blobs = read(&mut &reply[..]);
             assert_eq!(blobs.len(), contents.len());
             for (blob, content) in blobs.into_iter().zip(contents) {
                 assert_eq!(&blob, content);
                 let text = decode(blob);
                 match content.as_slice() {
                     [] => assert_eq!(text, Ok(String::new())),
-                    [0xff] => assert_eq!(text, Err("not valid UTF-8, left untouched".to_owned())),
+                    [0xff] => assert_eq!(text, Err(crate::failure::Cause::TextNotUtf8)),
                     _ => assert!(text.is_ok()),
                 }
             }
@@ -1791,14 +1783,18 @@ mod tests {
                     .collect()
             };
 
-            held_once(&framed("\n"), &contents, |reply| plain_blobs(reply, &ids));
+            held_once(&framed("\n"), &contents, |reply| {
+                plain_blobs(reply, &ids).unwrap().unwrap()
+            });
             held_once(&framed(&close), &contents, |reply| {
                 filtered_blobs(reply, &requests, &sentinel)
+                    .unwrap()
+                    .unwrap()
             });
         }
 
         let id = "a".repeat(40);
-        let unreadable = Err(format!("git cat-file cannot read blob {id}"));
+        let unreadable = Err(GitReply::BlobUnread(id.clone()));
         let missing = format!("{id} missing\n");
         assert_eq!(
             plain_blobs(&mut missing.as_bytes(), &[&id]).unwrap(),
@@ -1815,19 +1811,19 @@ mod tests {
         let oversized = format!("{id} blob {}\nx{close}", usize::MAX);
         assert_eq!(
             filtered_blobs(&mut oversized.as_bytes(), &requests, &sentinel).unwrap(),
-            Ok(vec![b"x".to_vec()])
+            Some(vec![b"x".to_vec()])
         );
 
         let unclosed = format!("{id} blob 1\nx");
         assert_eq!(
             filtered_blobs(&mut unclosed.as_bytes(), &requests, &sentinel).unwrap(),
-            unreadable
+            None
         );
 
         let extra = format!("{id} blob 1\nx{close}x");
         assert_eq!(
             filtered_blobs(&mut extra.as_bytes(), &requests, &sentinel).unwrap(),
-            Err("git cat-file printed more than the blobs it was asked for".to_owned())
+            None
         );
     }
 }

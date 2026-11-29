@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::gitignore::{Rule, ignored_by_rules, parse_ignore};
-use super::{Failure, Location, Repositories, has_git, searchable, shown_path};
+use super::{Location, Repositories, has_git, searchable};
+use crate::failure::{Cause, Failure};
 use crate::languages::{is_candidate, prunes};
-use crate::os::reason;
-use crate::paths::{dirname, join, quoted, relative, relative_bytes};
+use crate::paths::{dirname, join, relative};
 
 struct IgnoreSource {
     directory: PathBuf,
@@ -58,14 +58,13 @@ fn read_ignore_file(path: &Path) -> Option<io::Result<Vec<u8>>> {
 pub(super) struct Walk<'a> {
     dir: &'a str,
     real: &'a str,
-    cwd: &'a str,
     keep_generated: bool,
     repositories: &'a mut Repositories,
     pub(super) files: Vec<String>,
     pub(super) generated: bool,
     pub(super) nested: Vec<(String, String)>,
     pub(super) non_utf8_names: Vec<PathBuf>,
-    pub(super) errors: Vec<Failure>,
+    pub(super) failures: Vec<Failure>,
 }
 
 impl Walk<'_> {
@@ -94,14 +93,11 @@ impl Walk<'_> {
             })),
             Err(error) => {
                 let supplied = self.as_supplied(&ignore_file);
-                let raw = relative_bytes(self.cwd, supplied.as_os_str().as_bytes());
-                let shown = match std::str::from_utf8(&raw) {
-                    Ok(shown) => shown.to_owned(),
-                    Err(_) => quoted(&raw),
-                };
-
-                let line = format!("cannot read {shown}: {}", reason(&error));
-                self.errors.push(Failure::new(raw, line));
+                let failure = Failure::ignore_file(
+                    supplied.as_os_str().as_bytes(),
+                    Cause::Unreadable(error.into()),
+                );
+                self.failures.push(failure);
             }
         }
 
@@ -113,23 +109,20 @@ impl Walk<'_> {
             return false;
         }
 
-        let location = match searchable(dir) {
-            Ok(()) => self.repositories.locate(dir),
-            Err(error) => {
-                let shown = shown_path(self.cwd, dir);
-                Location::Failed(format!("cannot read {shown}: {}", reason(&error)))
-            }
-        };
+        if let Err(error) = searchable(dir) {
+            self.failures
+                .push(Failure::found(dir, Cause::Unreadable(error.into())));
+            return true;
+        }
 
-        match location {
+        match self.repositories.locate(dir) {
             Location::Outside => false,
             Location::Repository(root) => {
                 self.nested.push((dir.to_owned(), root));
                 true
             }
             Location::Failed(error) => {
-                self.errors
-                    .push(Failure::new(shown_path(self.cwd, dir), error));
+                self.failures.push(Failure::found(dir, error.into()));
                 true
             }
         }
@@ -153,9 +146,8 @@ impl Walk<'_> {
                 return;
             }
             Err(error) => {
-                let shown = shown_path(self.cwd, current);
-                let line = format!("cannot read {shown}: {}", reason(&error));
-                self.errors.push(Failure::new(shown, line));
+                self.failures
+                    .push(Failure::found(current, Cause::Unreadable(error.into())));
                 return;
             }
         };
@@ -197,21 +189,19 @@ impl Walk<'_> {
 pub(super) fn fallback_files<'a>(
     dir: &'a str,
     real: &'a str,
-    cwd: &'a str,
     keep_generated: bool,
     repositories: &'a mut Repositories,
 ) -> Walk<'a> {
     let mut walk = Walk {
         dir,
         real,
-        cwd,
         keep_generated,
         repositories,
         files: Vec::new(),
         generated: false,
         nested: Vec::new(),
         non_utf8_names: Vec::new(),
-        errors: Vec::new(),
+        failures: Vec::new(),
     };
 
     let mut ancestors = Vec::new();

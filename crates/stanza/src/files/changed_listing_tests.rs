@@ -71,7 +71,7 @@ fn changed_listing_without_a_written_set_requests_the_diff_and_the_untracked_lis
     let tree = listing_tree();
     let root = &tree.root;
     for hunks in [false, true] {
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         let calls = requested(&mut repositories, root, None, Caller::Hook, hunks);
         let diff_env = private_index(&mut repositories, root);
         assert_eq!(
@@ -98,7 +98,7 @@ fn changed_listing_of_a_written_set_requests_the_untracked_listing_only_for_an_u
 
     for (names, untracked) in rows {
         let set = written(names.iter().map(|name| tree.at(name)));
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         let hunked = requested(&mut repositories, root, Some(&set), Caller::Hook, true);
         let mut expected = vec![call(
             root,
@@ -113,7 +113,7 @@ fn changed_listing_of_a_written_set_requests_the_untracked_listing_only_for_an_u
 
         assert_eq!(hunked, expected, "{names:?}");
 
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         let whole = requested(&mut repositories, root, Some(&set), Caller::Hook, false);
         let command = if untracked {
             INDEXED_OR_OTHERS
@@ -151,7 +151,7 @@ fn changed_listing_drops_its_pathspecs_only_past_the_budget() {
 
     for (names, pathspecs) in rows {
         let set = written(names.iter().map(|name| tree.at(name)));
-        let mut repositories = Repositories::new(None);
+        let mut repositories = Repositories::default();
         let hunked = requested(&mut repositories, root, Some(&set), Caller::Hook, true);
         let diff_env = private_index(&mut repositories, root);
         assert_eq!(
@@ -180,7 +180,7 @@ fn changed_listing_leaves_out_a_written_path_outside_the_root() {
         tree.at("a.ts"),
         format!("{root}-b/a.ts"),
     ]);
-    let mut repositories = Repositories::new(None);
+    let mut repositories = Repositories::default();
     let calls = requested(&mut repositories, root, Some(&set), Caller::Hook, true);
     let diff_env = private_index(&mut repositories, root);
     assert_eq!(calls, [call(root, NAME_DIFF, &["a.ts"], diff_env)]);
@@ -203,7 +203,7 @@ fn changed_listing_requests_gitmodules_only_for_a_cli_caller_without_a_written_s
     let tree = listing_tree();
     let root = &tree.root;
     let set = written([tree.at("a.ts")]);
-    let cli = Caller::Cli(root);
+    let cli = Caller::Cli;
     let whole = |repositories: &mut Repositories| {
         vec![
             call(root, NAME_DIFF, &[], private_index(repositories, root)),
@@ -211,14 +211,14 @@ fn changed_listing_requests_gitmodules_only_for_a_cli_caller_without_a_written_s
         ]
     };
 
-    let mut repositories = Repositories::new(None);
+    let mut repositories = Repositories::default();
     assert_eq!(
         requested(&mut repositories, root, None, cli, false),
         whole(&mut repositories)
     );
 
     tree.write_text(".gitmodules", "[submodule \"s\"]\n\tpath = s\n");
-    let mut repositories = Repositories::new(None);
+    let mut repositories = Repositories::default();
     let mut with_gitmodules = whole(&mut repositories);
     with_gitmodules.push(call(root, GITMODULES, &[], GitEnv::Inherited));
     assert_eq!(
@@ -247,7 +247,7 @@ fn changed_listing_requests_gitmodules_only_for_a_cli_caller_without_a_written_s
 fn changed_listing_is_prepared_once_per_root_written_set_and_caller() {
     let tree = listing_tree();
     let other = listing_tree();
-    let cli = Caller::Cli(&tree.root);
+    let cli = Caller::Cli;
     let a = tree.at("a.ts");
     let b = tree.at("b.ts");
     let sets = [
@@ -269,7 +269,7 @@ fn changed_listing_is_prepared_once_per_root_written_set_and_caller() {
         inputs.push((&tree.root, Some(set), cli, true));
     }
 
-    let mut repositories = Repositories::new(None);
+    let mut repositories = Repositories::default();
     let prepare = |repositories: &mut Repositories| -> Vec<Rc<PreparedListing>> {
         inputs
             .iter()
@@ -311,7 +311,7 @@ fn collects_from_the_stored_listing(
 ) {
     let root = &tree.root;
     cold(|| {
-        let mut repositories = Repositories::new(Some(root));
+        let mut repositories = Repositories::default();
         let written = match &targets {
             Targets::Directory(_) => None,
             Targets::Written(written) => Some((*written).clone()),
@@ -320,7 +320,7 @@ fn collects_from_the_stored_listing(
         let listing = Rc::new(PreparedListing {
             root: root.clone(),
             written,
-            cli: matches!(caller, Caller::Cli(_)),
+            cli: matches!(caller, Caller::Cli),
             hunks: false,
             pathspecs: Vec::new(),
             names: names(&mut repositories),
@@ -339,7 +339,7 @@ fn collects_from_the_stored_listing(
             collect_changed(location, &mut repositories, kept.as_ref(), caller, false).unwrap();
 
         let files: Vec<String> = files.iter().map(|name| tree.at(name)).collect();
-        assert_eq!(selected.errors, Vec::<String>::new(), "{files:?}");
+        assert_eq!(selected.failures, Vec::<Failure>::new(), "{files:?}");
         assert_eq!(selected.files, files);
         assert_eq!(selected.submodules, Vec::<String>::new(), "{files:?}");
         assert_eq!(repositories.listings.len(), 1, "{files:?}");
@@ -362,7 +362,7 @@ fn changed_listing_preparation_is_shared() {
     ]);
 
     let set = written([tree.at("a.ts"), tree.at("b.ts")]);
-    let cli = Caller::Cli(root);
+    let cli = Caller::Cli;
     let cases = [
         (Targets::Directory(root), cli, false, 3),
         (Targets::Directory(root), cli, true, 3),
@@ -373,7 +373,7 @@ fn changed_listing_preparation_is_shared() {
 
     for (index, (targets, caller, hunks, count)) in cases.into_iter().enumerate() {
         cold(|| {
-            let mut repositories = Repositories::new(Some(root));
+            let mut repositories = Repositories::default();
             let mut located = locate_changed(targets, caller, hunks, &mut repositories);
             let (location, kept) = located.pop().unwrap();
             assert_eq!(location, Location::Repository(root.clone()), "case {index}");
@@ -393,7 +393,7 @@ fn changed_listing_preparation_is_shared() {
             } else {
                 vec![]
             };
-            assert_eq!(selected.errors, Vec::<String>::new(), "case {index}");
+            assert_eq!(selected.failures, Vec::<Failure>::new(), "case {index}");
             assert_eq!(
                 selected.files,
                 [tree.at("a.ts"), tree.at("b.ts")],
@@ -464,8 +464,8 @@ fn changed_listing_at_a_located_root_is_prepared_apart_from_its_prediction() {
     tree.write("sub/b.ts");
 
     cold(|| {
-        let cli = Caller::Cli(predicted);
-        let mut repositories = Repositories::new(Some(predicted));
+        let cli = Caller::Cli;
+        let mut repositories = Repositories::default();
         let mut groups =
             locate_changed(Targets::Directory(predicted), cli, false, &mut repositories);
 
@@ -486,7 +486,7 @@ fn changed_listing_at_a_located_root_is_prepared_apart_from_its_prediction() {
         let selected =
             collect_changed(location, &mut repositories, kept.as_ref(), cli, false).unwrap();
 
-        assert_eq!(selected.errors, Vec::<String>::new());
+        assert_eq!(selected.failures, Vec::<Failure>::new());
         assert_eq!(selected.files, [tree.at("sub/b.ts")]);
         assert_eq!(repositories.listings.len(), 2);
         assert_eq!(repositories.prefetched_calls(), at_prediction);
@@ -519,8 +519,8 @@ fn changed_listing_at_a_located_root_is_prepared_apart_from_its_prediction() {
     });
 }
 
-fn offered(root: &str, calls: Vec<GitCall>) -> Repositories {
-    let mut repositories = Repositories::new(Some(root));
+fn offered(calls: Vec<GitCall>) -> Repositories {
+    let mut repositories = Repositories::default();
     repositories.prefetch(&[], calls);
     repositories
 }
@@ -540,12 +540,12 @@ fn changed_listing_fallbacks_run_only_after_a_failed_diff() {
     let root = &tree.root;
     let set = written([tree.at("a.ts")]);
     cold(|| {
-        let mut repositories = offered(root, fallbacks(root, &["a.ts"]));
+        let mut repositories = offered(fallbacks(root, &["a.ts"]));
         let location = Location::Repository(root.clone());
         let selected =
             collect_changed(location, &mut repositories, Some(&set), Caller::Hook, true).unwrap();
 
-        assert_eq!(selected.errors, Vec::<String>::new());
+        assert_eq!(selected.failures, Vec::<Failure>::new());
         assert_eq!(repositories.prefetched_calls(), fallbacks(root, &["a.ts"]));
     });
 
@@ -554,15 +554,18 @@ fn changed_listing_fallbacks_run_only_after_a_failed_diff() {
     fs::remove_file(tree.at(&format!(".git/objects/{fanout}/{object}"))).unwrap();
 
     cold(|| {
-        let mut repositories = offered(root, fallbacks(root, &["a.ts"]));
+        let mut repositories = offered(fallbacks(root, &["a.ts"]));
         let location = Location::Repository(root.clone());
         let selected =
             collect_changed(location, &mut repositories, Some(&set), Caller::Hook, true).unwrap();
 
         assert!(
-            matches!(&selected.errors[..], [error] if error.contains("git diff failed")),
+            matches!(
+                &selected.failures[..],
+                [Failure { path: None, cause: Cause::Git(git) }] if git.subcommand == "diff"
+            ),
             "{:?}",
-            selected.errors
+            selected.failures
         );
 
         assert_eq!(
@@ -581,19 +584,16 @@ fn changed_listing_fallbacks_run_only_after_a_failed_diff() {
     unborn.write("b.ts");
 
     cold(|| {
-        let mut repositories = offered(
-            root,
-            vec![
-                call(root, INDEXED, &[], GitEnv::Inherited),
-                symbolic_ref(root),
-            ],
-        );
+        let mut repositories = offered(vec![
+            call(root, INDEXED, &[], GitEnv::Inherited),
+            symbolic_ref(root),
+        ]);
 
         let location = Location::Repository(root.clone());
         let selected =
             collect_changed(location, &mut repositories, None, Caller::Hook, false).unwrap();
 
-        assert_eq!(selected.errors, Vec::<String>::new());
+        assert_eq!(selected.failures, Vec::<Failure>::new());
         assert_eq!(selected.files, [unborn.at("a.ts"), unborn.at("b.ts")]);
         assert_eq!(repositories.prefetched_calls(), []);
     });
@@ -608,15 +608,18 @@ fn changed_listing_fallbacks_run_only_after_a_failed_diff() {
             call(root, OTHERS, &[], GitEnv::CLocale),
         ];
 
-        let mut repositories = offered(root, unreached.clone());
+        let mut repositories = offered(unreached.clone());
         let location = Location::Repository(root.clone());
         let selected =
             collect_changed(location, &mut repositories, None, Caller::Hook, false).unwrap();
 
         assert!(
-            matches!(&selected.errors[..], [error] if error.contains("git symbolic-ref failed")),
+            matches!(
+                &selected.failures[..],
+                [Failure { path: None, cause: Cause::Git(git) }] if git.subcommand == "symbolic-ref"
+            ),
             "{:?}",
-            selected.errors
+            selected.failures
         );
 
         assert_eq!(repositories.prefetched_calls(), unreached);

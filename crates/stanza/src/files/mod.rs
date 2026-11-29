@@ -18,9 +18,10 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 
 use crate::directories::{listed, listed_file, real_directory};
+use crate::failure::{Cause, Failure, GitFailure};
 use crate::languages::{Candidacy, candidacy, entry_for, is_candidate, prunes};
 use crate::os::{access, realpath, reason};
-use crate::paths::{basename, dirname, is_absolute, join, relative, resolve, shown};
+use crate::paths::{basename, dirname, is_absolute, join, relative, resolve};
 use crate::text::{is_js_line_terminator, is_js_whitespace, js_trim, js_trim_start};
 
 use attributes::{Candidates, NonUtf8Kept, SELECTION_ATTRIBUTES, Source, Verdict};
@@ -414,11 +415,6 @@ fn comment_body(text: &str) -> &str {
     js_trim(text.trim_start_matches(['/', '*']))
 }
 
-pub(super) fn unresolved(cwd: Option<&str>, path: &str, error: &io::Error) -> String {
-    let shown = cwd.map_or_else(|| path.to_owned(), |cwd| shown_path(cwd, path));
-    format!("cannot read {shown}: {}", reason(error))
-}
-
 pub(super) struct Unresolved {
     path: String,
     error: io::Error,
@@ -432,12 +428,15 @@ impl Unresolved {
         }
     }
 
-    pub(super) fn line(&self, cwd: Option<&str>) -> String {
-        unresolved(cwd, &self.path, &self.error)
+    fn failure(self) -> Failure {
+        Failure::found(&self.path, Cause::Unreadable(self.error.into()))
     }
 
-    fn failure(&self, cwd: &str) -> Failure {
-        Failure::new(shown_path(cwd, &self.path), self.line(Some(cwd)))
+    fn cause(self) -> Cause {
+        Cause::Unresolved {
+            at: self.path,
+            error: self.error.into(),
+        }
     }
 }
 
@@ -448,7 +447,7 @@ pub fn missing(error: &io::Error) -> bool {
 pub struct NonUtf8Arguments {
     pub names: Vec<PathBuf>,
     pub arguments: Vec<Seen>,
-    pub errors: Vec<String>,
+    pub failures: Vec<Failure>,
 }
 
 pub fn non_utf8_arguments(
@@ -459,7 +458,7 @@ pub fn non_utf8_arguments(
     let mut found = NonUtf8Arguments {
         names: Vec::new(),
         arguments: Vec::new(),
-        errors: Vec::new(),
+        failures: Vec::new(),
     };
 
     for input in inputs {
@@ -467,7 +466,7 @@ pub fn non_utf8_arguments(
         let sorted = match selected_non_utf8(path.clone(), repositories, false) {
             Ok(sorted) => sorted,
             Err(error) => {
-                found.errors.push(error);
+                found.failures.push(Failure::bare(error.into()));
                 found.arguments.push(Seen::default());
                 continue;
             }
@@ -517,7 +516,7 @@ fn selected_non_utf8(
     path: PathBuf,
     repositories: &mut Repositories,
     keep_generated: bool,
-) -> Result<NonUtf8Kept, String> {
+) -> Result<NonUtf8Kept, GitFailure> {
     let path: PathBuf = path.components().collect();
     let bytes = path.as_os_str().as_bytes();
     let valid = std::str::from_utf8(bytes).map_or_else(|error| error.valid_up_to(), str::len);
@@ -641,47 +640,10 @@ fn searchable(path: impl AsRef<Path>) -> io::Result<()> {
     access(path, libc::R_OK | libc::X_OK)
 }
 
-fn shown_path(cwd: &str, path: &str) -> String {
-    let shown = relative(cwd, path);
-    if shown.is_empty() {
-        ".".to_owned()
-    } else {
-        shown
-    }
-}
-
 fn sorted(mut items: Vec<String>) -> Vec<String> {
     items.sort();
     items.dedup();
     items
-}
-
-pub(crate) fn unique(items: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    items
-        .into_iter()
-        .filter(|item| seen.insert(item.clone()))
-        .collect()
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Failure {
-    path: Vec<u8>,
-    line: String,
-}
-
-impl Failure {
-    pub(super) fn new(path: impl Into<Vec<u8>>, line: String) -> Self {
-        Failure {
-            path: path.into(),
-            line,
-        }
-    }
-}
-
-fn failure_lines(mut failures: Vec<Failure>) -> Vec<String> {
-    failures.sort();
-    unique(failures.into_iter().map(|failure| failure.line).collect())
 }
 
 pub fn within(root: &str, path: &str) -> bool {
@@ -835,10 +797,8 @@ const UNREADABLE_FILE: Warning = Warning {
     separator: "': ",
 };
 
-fn unreadable_entry(cwd: &str, path: &str, error: &io::Error) -> Failure {
-    let shown = shown_path(cwd, unsearchable(path));
-    let line = format!("cannot read {shown}: {}", reason(error));
-    Failure::new(shown, line)
+fn unreadable_entry(path: &str, error: io::Error) -> Failure {
+    Failure::found(unsearchable(path), Cause::Unreadable(error.into()))
 }
 
 #[derive(Clone, Copy)]
@@ -891,7 +851,6 @@ fn unread_by_git(
     root: &str,
     real: &str,
     dir: &str,
-    cwd: &str,
     mut skipped: impl FnMut(&str) -> bool,
 ) -> Vec<Failure> {
     let mut failures = Vec::new();
@@ -911,23 +870,21 @@ fn unread_by_git(
             && let Err(error) = fs::symlink_metadata(&entry)
             && !missing(&error)
         {
-            failures.push(unreadable_entry(cwd, &entry, &error));
+            failures.push(unreadable_entry(&entry, error));
             continue;
         }
 
-        let shown = shown_path(cwd, &entry);
-        let text = format!("cannot read {shown}");
         let readable = match unread.kind {
             Unread::Directory => searchable(&entry),
             Unread::IgnoreFile => access(&entry, libc::R_OK),
         };
 
-        let line = match readable {
-            Err(error) if !missing(&error) => format!("{text}: {}", reason(&error)),
-            _ => format!("{text}: {}", unread.reason.to_lowercase()),
+        let cause = match readable {
+            Err(error) if !missing(&error) => Cause::Unreadable(error.into()),
+            _ => Cause::UnreadByGit(unread.reason.to_owned()),
         };
 
-        failures.push(Failure::new(shown, line));
+        failures.push(Failure::found(&entry, cause));
     }
 
     failures
@@ -968,7 +925,6 @@ fn directory_files(
     dir: &str,
     root: &str,
     argument: usize,
-    cwd: &str,
     keep_generated: bool,
     repositories: &mut Repositories,
     anchors: &mut Anchors,
@@ -976,14 +932,13 @@ fn directory_files(
     let listing = repositories.directory_listing(dir);
     let result = match &*listing {
         Ok(result) => result,
-        Err(error) => return Listed::failed(Failure::new(shown_path(cwd, dir), error.clone())),
+        Err(error) => return Listed::failed(Failure::found(dir, error.clone().into())),
     };
 
     let real = match realpath(dir) {
         Ok(real) => real,
         Err(error) => {
-            let line = unresolved(Some(cwd), dir, &error);
-            return Listed::failed(Failure::new(shown_path(cwd, dir), line));
+            return Listed::failed(Failure::found(dir, Cause::Unreadable(error.into())));
         }
     };
     let below_skipped = anchors.skipped_folder(root, dir, &real);
@@ -1006,7 +961,7 @@ fn directory_files(
     ) {
         Ok(sorted) => sorted,
         Err(error) => {
-            errors.push(Failure::new(shown_path(cwd, dir), error));
+            errors.push(Failure::found(dir, error.into()));
             NonUtf8Kept::unjudged(Vec::new())
         }
     };
@@ -1068,7 +1023,7 @@ fn directory_files(
                 Ok(regular) => regular,
                 Err(error) => {
                     if !missing(&error) {
-                        errors.push(unreadable_entry(cwd, path, &error));
+                        errors.push(unreadable_entry(path, error));
                     }
 
                     false
@@ -1077,17 +1032,10 @@ fn directory_files(
         })
         .collect();
 
-    errors.extend(unread_by_git(
-        &result.warnings,
-        root,
-        &real,
-        dir,
-        cwd,
-        |below| {
-            (below_skipped || prunes(below))
-                && !opted_in_folder(repositories, root, &resolve(&real, below))
-        },
-    ));
+    errors.extend(unread_by_git(&result.warnings, root, &real, dir, |below| {
+        (below_skipped || prunes(below))
+            && !opted_in_folder(repositories, root, &resolve(&real, below))
+    }));
 
     let mut inside = Candidates::default();
     for (file, candidacy) in files {
@@ -1095,7 +1043,7 @@ fn directory_files(
             Ok(real) if within(root, &real) => inside.add(real, candidacy, false, argument),
             Ok(_) => {}
             Err(unresolved) if missing(&unresolved.error) => {}
-            Err(unresolved) => errors.push(unresolved.failure(cwd)),
+            Err(unresolved) => errors.push(unresolved.failure()),
         }
     }
 
@@ -1158,7 +1106,7 @@ impl Seen {
 pub struct PathSelection {
     pub files: Vec<String>,
     pub non_utf8_names: Vec<PathBuf>,
-    pub errors: Vec<String>,
+    pub failures: Vec<Failure>,
     pub submodules: Vec<String>,
     pub opted_out: bool,
     pub arguments: Vec<Seen>,
@@ -1196,15 +1144,11 @@ pub fn collect_files(
         let (meta, link) = match kind {
             Ok(kind) => kind,
             Err(error) if missing(&error) => {
-                errors.push(Failure::new(
-                    input.as_str(),
-                    format!("no such file: {input}"),
-                ));
+                errors.push(Failure::typed(input, Cause::Missing(error.into())));
                 continue;
             }
             Err(error) => {
-                let line = format!("cannot read {input}: {}", reason(&error));
-                errors.push(Failure::new(input.as_str(), line));
+                errors.push(Failure::typed(input, Cause::Unreadable(error.into())));
                 continue;
             }
         };
@@ -1217,23 +1161,21 @@ pub fn collect_files(
 
             let listings = match repositories.locate(&path) {
                 Location::Failed(error) => {
-                    errors.push(Failure::new(input.as_str(), error));
+                    errors.push(Failure::typed(input, error.into()));
                     Vec::new()
                 }
                 Location::Outside => match realpath(&path) {
                     Ok(real) => {
-                        let walked =
-                            fallback_files(&path, &real, cwd, keep_generated, repositories);
+                        let walked = fallback_files(&path, &real, keep_generated, repositories);
                         seen[argument].kept |= !walked.files.is_empty();
                         seen[argument].generated |= walked.generated;
                         outside.extend(walked.files);
                         non_utf8_names.extend(walked.non_utf8_names);
-                        errors.extend(walked.errors);
+                        errors.extend(walked.failures);
                         walked.nested
                     }
                     Err(error) => {
-                        let line = format!("cannot read {input}: {}", reason(&error));
-                        errors.push(Failure::new(input.as_str(), line));
+                        errors.push(Failure::typed(input, Cause::Unreadable(error.into())));
                         Vec::new()
                     }
                 },
@@ -1245,7 +1187,6 @@ pub fn collect_files(
                     &dir,
                     &root,
                     argument,
-                    cwd,
                     keep_generated,
                     repositories,
                     &mut anchors,
@@ -1265,16 +1206,12 @@ pub fn collect_files(
         }
 
         if entry_for(&path).is_none() {
-            let line = format!("not a TypeScript or JavaScript file: {input}");
-            errors.push(Failure::new(input.as_str(), line));
+            errors.push(Failure::typed(input, Cause::Unsupported));
             continue;
         }
 
         if !meta.is_file() {
-            errors.push(Failure::new(
-                input.as_str(),
-                format!("not a regular file: {input}"),
-            ));
+            errors.push(Failure::typed(input, Cause::NotRegular));
             continue;
         }
 
@@ -1305,7 +1242,7 @@ pub fn collect_files(
                     let sorted = match selected_non_utf8(real, repositories, keep_generated) {
                         Ok(sorted) => sorted,
                         Err(error) => {
-                            errors.push(Failure::new(input.as_str(), error));
+                            errors.push(Failure::typed(input, error.into()));
                             continue;
                         }
                     };
@@ -1318,7 +1255,7 @@ pub fn collect_files(
                     continue;
                 }
                 None => {
-                    errors.push(Failure::new(input.as_str(), error.line(Some(cwd))));
+                    errors.push(Failure::typed(input, error.cause()));
                     continue;
                 }
             },
@@ -1327,7 +1264,7 @@ pub fn collect_files(
         let location = repositories.locate(dirname(&file));
         let anchor = match &location {
             Location::Failed(error) => {
-                errors.push(Failure::new(input.as_str(), error.clone()));
+                errors.push(Failure::typed(input, error.clone().into()));
                 continue;
             }
             Location::Repository(root) => root.clone(),
@@ -1368,7 +1305,7 @@ pub fn collect_files(
         let verdicts = match repositories.verdicts_by_attributes(candidates, &root, names) {
             Ok(verdicts) => verdicts,
             Err(error) => {
-                errors.push(Failure::new(shown_path(cwd, &root), error));
+                errors.push(Failure::found(&root, error.into()));
                 continue;
             }
         };
@@ -1415,7 +1352,7 @@ pub fn collect_files(
     PathSelection {
         files: sorted(files),
         non_utf8_names,
-        errors: failure_lines(errors),
+        failures: errors,
         submodules: sorted(skipped),
         opted_out,
         arguments: seen,
@@ -1623,14 +1560,14 @@ pub fn empty_reasons(
     cwd: &str,
     selection: &PathSelection,
     repositories: &mut Repositories,
-) -> Result<Vec<Option<EmptyReason>>, String> {
+) -> Result<Vec<Option<EmptyReason>>, Failure> {
     let arguments = paths
         .iter()
         .map(|input| {
             let path = supplied(cwd, input);
             match fs::metadata(&path) {
                 Ok(kind) => Ok((path, kind)),
-                Err(error) => Err(unresolved(Some(cwd), &path, &error)),
+                Err(error) => Err(Failure::found(&path, Cause::Unreadable(error.into()))),
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1674,7 +1611,8 @@ pub fn empty_reasons(
         if kind.is_file() {
             walk.saw_supported = entry_for(&path).is_some();
         } else if kind.is_dir() {
-            let real = realpath(&path).map_err(|error| unresolved(Some(cwd), &path, &error))?;
+            let real = realpath(&path)
+                .map_err(|error| Failure::found(&path, Cause::Unreadable(error.into())))?;
             let (ignored, below_skipped) = match repositories.locate(&path) {
                 Location::Repository(root) => (
                     EmptyReason::Ignored,
@@ -1717,9 +1655,7 @@ pub enum SkipReason {
 pub enum StdinTarget {
     Format { path: String, root: Option<String> },
     Skip(SkipReason),
-    Unsupported(String),
-    Unreadable(String),
-    Failed(String),
+    Failed(Failure),
 }
 
 fn existing_ancestor(path: &str) -> &str {
@@ -1734,27 +1670,20 @@ fn existing_ancestor(path: &str) -> &str {
 pub fn stdin_target(input: &str, cwd: &str, repositories: &mut Repositories) -> StdinTarget {
     let path = supplied(cwd, input);
     if entry_for(&path).is_none() {
-        return StdinTarget::Unsupported(format!(
-            "not a TypeScript or JavaScript file: {}",
-            shown(input)
-        ));
+        return StdinTarget::Failed(Failure::typed(input, Cause::Unsupported));
     }
 
     let directory = existing_ancestor(dirname(&path));
     let real = match realpath(directory) {
         Ok(real) => real,
         Err(error) => {
-            return StdinTarget::Unreadable(format!(
-                "cannot read {}: {}",
-                shown(input),
-                reason(&error)
-            ));
+            return StdinTarget::Failed(Failure::typed(input, Cause::Unreadable(error.into())));
         }
     };
 
     let file = join(&real, &relative(directory, &path));
     let root = match repositories.locate(&real) {
-        Location::Failed(error) => return StdinTarget::Failed(error),
+        Location::Failed(error) => return StdinTarget::Failed(Failure::bare(error.into())),
         Location::Outside
             if Anchors::default().selected_below(dirname(&file), &path, &file, false)
                 == Candidacy::Yes =>
@@ -1788,7 +1717,7 @@ pub fn stdin_target(input: &str, cwd: &str, repositories: &mut Repositories) -> 
     let mut candidates = Candidates::default();
     candidates.push(file.clone(), candidacy);
     match repositories.drop_by_attributes(candidates, &root, &SELECTION_ATTRIBUTES) {
-        Err(error) => StdinTarget::Failed(error),
+        Err(error) => StdinTarget::Failed(Failure::bare(error.into())),
         Ok((kept, opted_out)) if kept.is_empty() => skip(opted_out),
         Ok(_) => StdinTarget::Format {
             path: file,
@@ -1834,24 +1763,16 @@ mod tests {
         ]
         .join("\n");
 
-        let failures = unread_by_git(
-            &warnings,
-            "/absent",
-            "/absent",
-            "/absent",
-            "/absent",
-            |folder| folder == "dist",
-        );
+        let failures = unread_by_git(&warnings, "/absent", "/absent", "/absent", |folder| {
+            folder == "dist"
+        });
 
-        let lines: Vec<&str> = failures
-            .iter()
-            .map(|failure| failure.line.as_str())
-            .collect();
+        let denied = || Cause::UnreadByGit("Permission denied".to_owned());
         assert_eq!(
-            lines,
+            failures,
             [
-                "cannot read sub/.gitignore: permission denied",
-                "cannot read c?r: permission denied",
+                Failure::found("/absent/sub/.gitignore", denied()),
+                Failure::found("/absent/c?r", denied()),
             ]
         );
     }

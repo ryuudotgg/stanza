@@ -20,7 +20,7 @@ use crate::testing::scratch::{Scratch, git};
 pub(super) struct Captured(Rc<RefCell<Vec<u8>>>);
 
 impl Captured {
-    fn take_text(&self) -> String {
+    pub(super) fn take_text(&self) -> String {
         String::from_utf8(self.0.take()).unwrap()
     }
 }

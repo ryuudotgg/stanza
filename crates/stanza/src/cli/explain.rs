@@ -1,7 +1,9 @@
 use super::args::ExplainArguments;
+use super::failure::{Spelling, lines, sentence};
 use super::report::printed_path;
 use super::{Io, Program, required_cwd};
 use crate::engine::explain::Request;
+use crate::failure::Failure;
 use crate::files::{
     EmptyReason, GIT_MISSING, Repositories, collect_files, empty_reasons, has_git,
     is_generated_header, missing, supplied,
@@ -55,10 +57,10 @@ pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io) -> i32 {
     };
 
     let named = std::slice::from_ref(&args.path);
-    let mut repositories = Repositories::new(Some(&cwd));
+    let mut repositories = Repositories::default();
     let selection = collect_files(named, &cwd, false, &mut repositories);
-    if !selection.errors.is_empty() {
-        for error in &selection.errors {
+    if !selection.failures.is_empty() {
+        for error in lines(&selection.failures, &Spelling::new(Some(&cwd), Some(&cwd))) {
             io.error(Program::Stanza, error);
         }
 
@@ -80,7 +82,8 @@ pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io) -> i32 {
 
     let text = match decode(bytes) {
         Ok(text) => text,
-        Err(message) => {
+        Err(cause) => {
+            let message = sentence(&Failure::bare(cause), &Spelling::new(None, None));
             io.error(
                 Program::Stanza,
                 format_args!("{}: {message}", shown(&args.path)),

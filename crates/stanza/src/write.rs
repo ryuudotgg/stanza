@@ -6,12 +6,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
-use crate::engine::rules::Rule;
-use crate::engine::types::Finding;
-use crate::os::{access, reason};
+use crate::failure::{Cause, Truncation};
+use crate::os::access;
 use crate::signals;
-
-const CHANGED: &str = "changed while stanza ran, left untouched";
 
 fn temp_path(real: &Path) -> PathBuf {
     let random = RandomState::new().build_hasher().finish();
@@ -44,7 +41,7 @@ fn create_temp(temp: &Path, text: &str) -> io::Result<File> {
 enum Written {
     Fixed,
     Changed,
-    Truncated(io::Error),
+    InPlaceFailed { error: io::Error, restored: bool },
 }
 
 fn unchanged(real: &Path, read: &str) -> io::Result<bool> {
@@ -227,8 +224,10 @@ fn write_in_place(real: &Path, text: &str, read: &str) -> io::Result<Written> {
 
     match written {
         Ok(()) => Ok(Written::Fixed),
-        Err(error) if fs::write(real, original).is_err() => Ok(Written::Truncated(error)),
-        Err(error) => Err(error),
+        Err(error) => Ok(Written::InPlaceFailed {
+            error,
+            restored: fs::write(real, original).is_ok(),
+        }),
     }
 }
 
@@ -259,26 +258,26 @@ fn write_file(path: &str, text: &str, read: &str) -> io::Result<Written> {
     write_in_place(&real, text, read)
 }
 
-fn unwritten(written: io::Result<Written>) -> Option<Finding> {
-    let message = match written {
-        Ok(Written::Fixed) => return None,
-        Ok(Written::Changed) => CHANGED.to_owned(),
-        Ok(Written::Truncated(error)) => format!(
-            "cannot write: {}, restore failed, the file may be truncated",
-            reason(&error)
-        ),
-        Err(error) => format!("cannot write: {}", reason(&error)),
-    };
-
-    Some(Finding {
-        line: 1,
-        col: 1,
-        rule: Rule::Write,
-        message,
-    })
+fn unwritten(written: io::Result<Written>) -> Option<Cause> {
+    match written {
+        Ok(Written::Fixed) => None,
+        Ok(Written::Changed) => Some(Cause::Raced),
+        Ok(Written::InPlaceFailed { error, restored }) => Some(Cause::Unwritten {
+            error: error.into(),
+            truncation: if restored {
+                Truncation::Restored
+            } else {
+                Truncation::Unrestored
+            },
+        }),
+        Err(error) => Some(Cause::Unwritten {
+            error: error.into(),
+            truncation: Truncation::NotBegun,
+        }),
+    }
 }
 
-pub fn write_fixed(path: &str, text: &str, read: &str) -> Option<Finding> {
+pub fn write_fixed(path: &str, text: &str, read: &str) -> Option<Cause> {
     unwritten(write_file(path, text, read))
 }
 
@@ -288,9 +287,11 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     use super::*;
+    use crate::cli::failure::merge_outcomes;
     use crate::cli::printed;
     use crate::engine::types::{Braces, FileFindings, Mode};
-    use crate::format::{Formatted, Input, Outcome, Run, format_inputs, merge_outcomes, read_text};
+    use crate::failure::{Failure, OsError};
+    use crate::format::{Input, Outcome, Run, format_file, read_text};
     use crate::testing::docs::{PATH, output_fence};
     use crate::testing::scratch::Scratch;
 
@@ -298,11 +299,11 @@ mod tests {
 
     const SPACED: &str = "function f() {\n  const x = {\n    a,\n  };\n\n  log(x);\n}\n";
 
-    fn fix(file: &Path) -> Formatted {
+    fn fix(file: &Path) -> Outcome {
         fix_after(file, |_| {})
     }
 
-    fn fix_after(file: &Path, between: impl FnOnce(&Path)) -> Formatted {
+    fn fix_after(file: &Path, between: impl FnOnce(&Path)) -> Outcome {
         let path = file.to_string_lossy().into_owned();
         let input = Input {
             output: "a.ts".to_owned(),
@@ -318,15 +319,16 @@ mod tests {
             write: true,
         };
 
-        format_inputs([input].into_iter(), &run)
+        format_file(input, &run)
     }
 
     fn unwritten_rows(written: Written) -> String {
         let outcome = Outcome {
             findings: FileFindings {
                 path: PATH.to_owned(),
-                findings: unwritten(Ok(written)).into_iter().collect(),
+                findings: Vec::new(),
             },
+            failure: unwritten(Ok(written)).map(|cause| Failure::found(PATH, cause)),
             failed: true,
             ..Outcome::default()
         };
@@ -346,7 +348,10 @@ mod tests {
     fn fault_docs_possibly_truncated_file() {
         let full = io::Error::from_raw_os_error(libc::ENOSPC);
         assert_eq!(
-            unwritten_rows(Written::Truncated(full)),
+            unwritten_rows(Written::InPlaceFailed {
+                error: full,
+                restored: false,
+            }),
             output_fence("Possibly Truncated File")
         );
     }
@@ -377,13 +382,8 @@ mod tests {
         }
     }
 
-    fn written(formatted: &Formatted) -> Vec<&str> {
-        formatted
-            .findings
-            .ordered()
-            .filter(|located| located.finding.rule == Rule::Write)
-            .map(|located| located.finding.message.as_str())
-            .collect()
+    fn written(outcome: &Outcome) -> Option<&Cause> {
+        outcome.failure.as_ref().map(|failure| &failure.cause)
     }
 
     #[test]
@@ -395,8 +395,8 @@ mod tests {
 
         let formatted = fix_after(&file, |file| fs::write(file, "edited\n").unwrap());
         assert!(formatted.failed);
-        assert!(formatted.rewritten.is_empty());
-        assert_eq!(written(&formatted), [CHANGED]);
+        assert!(formatted.rewritten.is_none());
+        assert_eq!(written(&formatted), Some(&Cause::Raced));
         assert_eq!(fs::read_to_string(&file).unwrap(), "edited\n");
         assert_eq!(listing(dir), ["a.ts"]);
     }
@@ -424,7 +424,7 @@ mod tests {
             assert_eq!(now.modified().unwrap(), modified);
         });
 
-        assert_eq!(written(&formatted), [CHANGED]);
+        assert_eq!(written(&formatted), Some(&Cause::Raced));
         assert_eq!(fs::read_to_string(&file).unwrap(), edited);
     }
 
@@ -439,7 +439,7 @@ mod tests {
 
         let formatted = fix_after(&file, |file| fs::write(file, "edited\n").unwrap());
         assert!(formatted.failed);
-        assert_eq!(written(&formatted), [CHANGED]);
+        assert_eq!(written(&formatted), Some(&Cause::Raced));
         assert_eq!(fs::read_to_string(&twin).unwrap(), "edited\n");
     }
 
@@ -730,6 +730,13 @@ mod tests {
         assert_eq!((replaced.uid(), replaced.gid()), (1000, 1000));
     }
 
+    fn denied() -> Cause {
+        Cause::Unwritten {
+            error: OsError::os(libc::EACCES),
+            truncation: Truncation::NotBegun,
+        }
+    }
+
     #[test]
     fn in_place_open_failure_keeps_the_file() {
         if unsafe { libc::geteuid() } == 0 {
@@ -742,8 +749,10 @@ mod tests {
         fs::write(&file, SPREAD).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
 
-        let finding = unwritten(write_in_place(&file, SPACED, SPREAD)).unwrap();
-        assert_eq!(finding.message, "cannot write: permission denied");
+        assert_eq!(
+            unwritten(write_in_place(&file, SPACED, SPREAD)),
+            Some(denied())
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), SPREAD);
     }
 
@@ -761,7 +770,7 @@ mod tests {
 
         let formatted = fix(&file);
         assert!(formatted.failed);
-        assert_eq!(written(&formatted), ["cannot write: permission denied"]);
+        assert_eq!(written(&formatted), Some(&denied()));
         assert_eq!(fs::read_to_string(&file).unwrap(), SPREAD);
     }
 }

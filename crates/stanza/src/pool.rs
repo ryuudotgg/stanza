@@ -152,8 +152,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::cli::failure::merge_outcomes;
     use crate::cli::printed;
-    use crate::format::{Outcome, merge_outcomes};
+    use crate::format::Outcome;
     use crate::testing::docs::{before_summary, output_fence};
 
     #[test]

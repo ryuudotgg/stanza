@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use super::discovery::{GitDirs, git_dirs};
-use super::git::{GitEnv, GitError, Repositories, decoded};
+use super::git::{GitEnv, Repositories, decoded};
+use crate::failure::GitFailure;
 use crate::os::lstat_if_present;
 use crate::paths::join;
 
@@ -396,7 +397,7 @@ impl Repositories {
         GitEnv::WorktreeDiff(self.private_index(root).map(PrivateIndex::copy))
     }
 
-    pub(super) fn write_tree(&mut self, root: &str) -> Result<String, String> {
+    pub(super) fn write_tree(&mut self, root: &str) -> Result<String, GitFailure> {
         let copy = self.private_index(root).and_then(PrivateIndex::unlocked);
 
         // Writing the copy as a split index can make a new shared index in .git and expire the one the real index names.
@@ -407,8 +408,7 @@ impl Repositories {
         };
 
         let tree = self
-            .git(root, args, None, &GitEnv::WorktreeDiff(copy))
-            .map_err(GitError::message)?
+            .git(root, args, None, &GitEnv::WorktreeDiff(copy))?
             .output;
         Ok(decoded(&tree).trim().to_owned())
     }
@@ -658,7 +658,7 @@ mod tests {
     }
 
     fn unset() -> Repositories {
-        Repositories::in_environment(None, InheritedEnvironment::UNSET)
+        Repositories::in_environment(InheritedEnvironment::UNSET)
     }
 
     type Scanned = (Option<Vec<(String, bool)>>, bool);

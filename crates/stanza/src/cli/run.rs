@@ -3,22 +3,23 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
 use super::args::Arguments;
+use super::failure::{Spelling, format_inputs, invalid_lines, lines, merge_outcomes, sentence};
 use super::io::Stream;
 use super::report::{
-    Report, Scope, empty_lines, empty_message, invalid_lines, printed_path, repair_lines, status,
-    summary_line, warn_crashed, warn_submodules, warn_unread,
+    Report, Scope, empty_lines, empty_message, printed_path, repair_lines, status, summary_line,
+    warn_crashed, warn_submodules, warn_unread,
 };
 use super::{Io, Program, required_cwd, resolved_cwd, resolving_cwd};
 use crate::engine::rules::Rule;
 use crate::engine::types::Mode;
+use crate::failure::Failure;
 use crate::files::{
     Caller, Changed, EmptyReason, GIT_MISSING, Location, PathSelection, Repositories, Seen,
     StdinTarget, Targets, collect_changed, collect_files, collect_staged, empty_reasons, has_git,
-    locate_changed, non_utf8_arguments, non_utf8_reason, stdin_target, unique,
+    locate_changed, non_utf8_arguments, non_utf8_reason, stdin_target,
 };
 use crate::format::{
-    Formatted, Input, Outcome, Run, Unread, decode, format_file, format_inputs, hard_linked,
-    merge_outcomes, read_text,
+    Formatted, Input, Outcome, Run, Unread, decode, format_file, hard_linked, read_text,
 };
 use crate::os::reason;
 use crate::paths::quoted;
@@ -38,20 +39,16 @@ pub(crate) fn run_stdin(input: &str, args: &Arguments, io: &mut Io) -> i32 {
         Err(error) => return stdin_failure(input, &source, error, args, io),
     };
 
-    let target = stdin_target(input, &base, &mut Repositories::new(io.cwd.as_deref().ok()));
+    let spelling = Spelling::new(None, io.cwd.as_deref().ok()).quoting_typed();
+    let target = stdin_target(input, &base, &mut Repositories::default());
     let (path, errors) = match target {
         StdinTarget::Format { path, .. } => (Some(path), Vec::new()),
         StdinTarget::Skip(_) => (None, Vec::new()),
-        StdinTarget::Unsupported(error)
-        | StdinTarget::Unreadable(error)
-        | StdinTarget::Failed(error)
-            if args.mode == Mode::Fix =>
-        {
-            return stdin_failure(input, &source, error, args, io);
+        StdinTarget::Failed(failure) if args.mode == Mode::Fix => {
+            let message = sentence(&failure, &spelling);
+            return stdin_failure(input, &source, message, args, io);
         }
-        StdinTarget::Unsupported(error)
-        | StdinTarget::Unreadable(error)
-        | StdinTarget::Failed(error) => (None, vec![error]),
+        StdinTarget::Failed(failure) => (None, vec![sentence(&failure, &spelling)]),
     };
 
     let echo = (args.mode == Mode::Fix).then(|| source.clone());
@@ -134,16 +131,16 @@ pub(crate) fn run_paths(
         return 2;
     };
 
-    let mut repositories = Repositories::new(io.cwd.as_deref().ok());
+    let mut repositories = Repositories::default();
     let mut selected = collect_files(paths, &base, false, &mut repositories);
     let arguments = non_utf8_arguments(non_utf8, &base, &mut repositories);
-    selected.errors.extend(arguments.errors);
-    selected.errors = unique(std::mem::take(&mut selected.errors));
+    selected.failures.extend(arguments.failures);
     selected.non_utf8_names.extend(arguments.names);
     selected.opted_out |= arguments.arguments.iter().any(|seen| seen.opted_out);
 
     let non_utf8 = non_utf8.iter().map(|path| quoted(path.as_bytes()));
     let named: Vec<String> = paths.iter().cloned().chain(non_utf8).collect();
+    let selection_base = base.clone();
     let explanation = Explanation {
         paths: paths.to_vec(),
         base,
@@ -160,12 +157,12 @@ pub(crate) fn run_paths(
     };
 
     let selected_nothing = selected.files.is_empty()
-        && selected.errors.is_empty()
+        && selected.failures.is_empty()
         && selected.non_utf8_names.is_empty();
 
     let (empty, generated) = if selected_nothing {
         let empty = explanation.lines(false).unwrap_or_else(|failure| {
-            selected.errors.push(failure);
+            selected.failures.push(failure);
             Vec::new()
         });
 
@@ -179,7 +176,9 @@ pub(crate) fn run_paths(
         io.notice(Program::Stanza, GIT_MISSING);
     }
 
-    format_selected(Ok((selected, empty)), generated, args, io)
+    let cwd = io.cwd.clone().ok();
+    let spelling = Spelling::new(Some(&selection_base), cwd.as_deref());
+    format_selected(Ok((selected, empty)), &spelling, generated, args, io)
 }
 
 struct Explanation {
@@ -193,7 +192,7 @@ struct Explanation {
 }
 
 impl Explanation {
-    fn lines(mut self, header_generated: bool) -> Result<Vec<String>, String> {
+    fn lines(mut self, header_generated: bool) -> Result<Vec<String>, Failure> {
         let reasons = empty_reasons(
             &self.paths,
             &self.base,
@@ -239,12 +238,13 @@ pub(crate) fn run_changed(hunks: bool, args: &Arguments, io: &mut Io) -> i32 {
     };
 
     let selected = select_changed(&base, hunks).map(|selected| (selected, Vec::new()));
-    format_selected(selected, None, args, io)
+    let spelling = Spelling::new(Some(&base), Some(&base));
+    format_selected(selected, &spelling, None, args, io)
 }
 
-fn select_changed(base: &str, hunks: bool) -> Result<PathSelection, String> {
-    let mut repositories = Repositories::new(Some(base));
-    let caller = Caller::Cli(base);
+fn select_changed(base: &str, hunks: bool) -> Result<PathSelection, Failure> {
+    let mut repositories = Repositories::default();
+    let caller = Caller::Cli;
     let location = locate_changed(Targets::Directory(base), caller, hunks, &mut repositories)
         .pop()
         .map_or(Location::Outside, |(location, _)| location);
@@ -253,14 +253,16 @@ fn select_changed(base: &str, hunks: bool) -> Result<PathSelection, String> {
 }
 
 fn format_selected(
-    selected: Result<(PathSelection, Vec<String>), String>,
+    selected: Result<(PathSelection, Vec<String>), Failure>,
+    spelling: &Spelling,
     generated: Option<Box<dyn FnOnce() -> Vec<String>>>,
     args: &Arguments,
     io: &mut Io,
 ) -> i32 {
-    let (mut collected, empty) = match selected {
+    let (collected, empty) = match selected {
         Ok(selected) => selected,
-        Err(error) => {
+        Err(failure) => {
+            let error = sentence(&failure, spelling);
             io.error(
                 Program::Stanza,
                 format_args!("file selection failed: {error}"),
@@ -269,10 +271,13 @@ fn format_selected(
         }
     };
 
-    let invalid = invalid_lines(io.cwd.as_deref().ok(), &collected.non_utf8_names);
-    collected.errors.extend(invalid);
+    let mut errors = lines(&collected.failures, spelling);
+    errors.extend(invalid_lines(
+        io.cwd.as_deref().ok(),
+        &collected.non_utf8_names,
+    ));
 
-    let generated = generated.filter(|_| collected.errors.is_empty());
+    let generated = generated.filter(|_| errors.is_empty());
 
     warn_submodules(io, &collected.submodules);
     for line in empty {
@@ -293,14 +298,7 @@ fn format_selected(
     };
 
     let (formatted, pool_warning) = format_files(sources, &run, io);
-    finish_files(
-        args,
-        io,
-        &formatted,
-        &collected.errors,
-        pool_warning,
-        generated,
-    )
+    finish_files(args, io, &formatted, &errors, pool_warning, generated)
 }
 
 pub(crate) struct Sources<'a> {
@@ -397,7 +395,7 @@ pub(crate) fn run_staged(hunks: bool, args: &Arguments, io: &mut Io) -> i32 {
         return 2;
     };
 
-    let mut collected = collect_staged(&cwd, &mut Repositories::new(Some(&cwd)), hunks);
+    let mut collected = collect_staged(&cwd, &mut Repositories::default(), hunks);
     let blobs = match &mut collected {
         Ok(staged) => {
             warn_submodules(io, &staged.submodules);
@@ -433,7 +431,7 @@ pub(crate) fn run_staged(hunks: bool, args: &Arguments, io: &mut Io) -> i32 {
 
     let errors = match &collected {
         Ok(staged) => invalid_lines(Some(&cwd), &staged.non_utf8_names),
-        Err(error) => vec![error.clone()],
+        Err(failure) => vec![sentence(failure, &Spelling::new(Some(&cwd), Some(&cwd)))],
     };
 
     for error in &errors {

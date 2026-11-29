@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use indexmap::IndexSet;
 
-use super::git::{GitEnv, GitError, GitVariable, GitVariables, Repositories, decoded};
+use super::git::{GitEnv, GitVariable, GitVariables, Repositories, decoded};
 use super::index::RootIndex;
 use super::within;
+use crate::failure::GitFailure;
 use crate::languages::Candidacy;
 use crate::os::lstat_if_present;
 use crate::paths::{dirname, is_absolute, join, relative};
@@ -383,7 +384,7 @@ impl Repositories {
         root: &str,
         names: &[&str],
         source: Source,
-    ) -> Result<Attributes, String> {
+    ) -> Result<Attributes, GitFailure> {
         if files.is_empty() {
             return Ok(Attributes::default());
         }
@@ -403,7 +404,7 @@ impl Repositories {
         root: &str,
         names: &[&str],
         source: Source,
-    ) -> Result<Attributes, String> {
+    ) -> Result<Attributes, GitFailure> {
         let mut input = Vec::new();
         for path in paths {
             input.extend_from_slice(path.as_ref());
@@ -418,9 +419,7 @@ impl Repositories {
         args.extend(names);
         args.extend(["-z", "--stdin"]);
 
-        let result = self
-            .git(root, &args, Some(&input), &GitEnv::Inherited)
-            .map_err(GitError::message)?;
+        let result = self.git(root, &args, Some(&input), &GitEnv::Inherited)?;
 
         Ok(Attributes::parsed(&result.output))
     }
@@ -430,7 +429,7 @@ impl Repositories {
         mut candidates: Candidates,
         root: &str,
         names: &[&str],
-    ) -> Result<Vec<(Candidate, Verdict)>, String> {
+    ) -> Result<Vec<(Candidate, Verdict)>, GitFailure> {
         if !self.may_opt_in(&candidates.in_skipped_folder(), root) {
             candidates
                 .0
@@ -446,7 +445,7 @@ impl Repositories {
         candidates: Candidates,
         root: &str,
         names: &[&str],
-    ) -> Result<(Vec<String>, bool), String> {
+    ) -> Result<(Vec<String>, bool), GitFailure> {
         self.verdicts_by_attributes(candidates, root, names)
             .map(kept_files)
     }
@@ -457,7 +456,7 @@ impl Repositories {
         root: &str,
         names: &[&str],
         source: Source,
-    ) -> Result<NonUtf8Kept, String> {
+    ) -> Result<NonUtf8Kept, GitFailure> {
         if paths.is_empty() {
             return Ok(NonUtf8Kept::unjudged(paths));
         }
@@ -549,7 +548,7 @@ mod tests {
         let repository = Tree::repository();
         fs::write(repository.at(".gitattributes"), b"bad\xff.ts -stanza\n").unwrap();
         let names: [&[u8]; 2] = [b"bad\xff.ts", b"bad\xef\xbf\xbd.ts"];
-        let attributes = Repositories::new(None)
+        let attributes = Repositories::default()
             .query_attributes(names, &repository.root, &["stanza"], Source::Worktree)
             .unwrap();
 

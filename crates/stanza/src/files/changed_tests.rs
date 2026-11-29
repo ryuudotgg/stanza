@@ -10,7 +10,7 @@ use crate::files::selection_tests::{
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Collected {
     files: Vec<String>,
-    errors: Vec<String>,
+    failures: Vec<Failure>,
     submodules: Vec<String>,
     changed_lines: BTreeMap<String, Changed>,
 }
@@ -31,7 +31,7 @@ impl Collected {
                 .filter(|path| written.contains(*path))
                 .cloned()
                 .collect(),
-            errors: self.errors.clone(),
+            failures: self.failures.clone(),
             submodules: self.submodules.clone(),
             changed_lines: self
                 .changed_lines
@@ -46,26 +46,19 @@ impl Collected {
 fn changed(cwd: &str, hunks: bool, written: Option<&IndexSet<String>>) -> Collected {
     let PathSelection {
         files,
-        errors,
+        failures,
         submodules,
         changed_lines,
         ..
     } = cold(|| {
-        let mut repositories = Repositories::new(Some(cwd));
+        let mut repositories = Repositories::default();
         let location = repositories.locate(cwd);
-        collect_changed(
-            location,
-            &mut repositories,
-            written,
-            Caller::Cli(cwd),
-            hunks,
-        )
-        .unwrap()
+        collect_changed(location, &mut repositories, written, Caller::Cli, hunks).unwrap()
     });
 
     Collected {
         files,
-        errors,
+        failures,
         submodules,
         changed_lines: changed_lines.into_iter().collect(),
     }
@@ -331,14 +324,17 @@ fn a_broken_branch_ref_is_an_error_an_orphan_branch_is_not() {
     fs::write(tree.at(".git/refs/heads/fresh"), "junk\n").unwrap();
     let broken = changed(&tree.root, false, None);
     assert!(
-        matches!(&broken.errors[..], [error] if error.contains("git symbolic-ref failed")),
+        matches!(
+            &broken.failures[..],
+            [Failure { path: None, cause: Cause::Git(git) }] if git.subcommand == "symbolic-ref"
+        ),
         "{broken:?}"
     );
 
     assert_eq!(
         broken,
         Collected {
-            errors: broken.errors.clone(),
+            failures: broken.failures.clone(),
             ..Collected::default()
         }
     );
@@ -352,16 +348,19 @@ fn changed_with_a_broken_git_index_is_an_error_not_an_empty_selection() {
     fs::write(tree.at(".git/index"), "junkjunkjunkjunkjunk").unwrap();
 
     let broken = changed(&tree.root, false, None);
-    assert!(!broken.errors.is_empty(), "{broken:?}");
+    assert!(!broken.failures.is_empty(), "{broken:?}");
     assert!(
-        broken.errors.iter().all(|error| error.contains("git")),
+        broken
+            .failures
+            .iter()
+            .all(|failure| matches!(failure.cause, Cause::Git(_))),
         "{broken:?}"
     );
 
     assert_eq!(
         broken,
         Collected {
-            errors: broken.errors.clone(),
+            failures: broken.failures.clone(),
             ..Collected::default()
         }
     );
@@ -397,8 +396,8 @@ fn a_written_set_narrows_changed_files_to_it() {
 
         let whole = changed(&tree.root, hunks, None);
         assert_eq!(
-            whole.errors,
-            Vec::<String>::new(),
+            whole.failures,
+            Vec::<Failure>::new(),
             "born={born}, hunks={hunks}"
         );
 
@@ -464,7 +463,7 @@ fn unindexed_and_new_files_select_as_the_whole_run_does(tree: &Tree, index: Inde
 
     let case = format!("{index:?}, hunks={hunks}");
     let whole = changed(&tree.root, hunks, None);
-    assert_eq!(whole.errors, Vec::<String>::new(), "{case}");
+    assert_eq!(whole.failures, Vec::<Failure>::new(), "{case}");
     assert_eq!(
         whole.files,
         ["kept.ts", "new.ts", "removed.ts"].map(|name| tree.at(name)),
@@ -534,7 +533,7 @@ fn a_written_set_past_the_pathspec_budget_still_narrows_changed_files() {
     tree.write("other.ts");
 
     let whole = changed(&tree.root, false, None);
-    assert_eq!(whole.errors, Vec::<String>::new());
+    assert_eq!(whole.failures, Vec::<Failure>::new());
 
     let narrowed = changed(&tree.root, false, Some(&selected));
     assert_eq!(narrowed, whole.narrowed(&selected));
@@ -561,8 +560,8 @@ fn a_written_set_past_the_pathspec_budget_lists_untracked_files_as_the_whole_run
 
     let whole = changed(&tree.root, false, None);
     let hunked = changed(&tree.root, true, None);
-    assert_eq!(whole.errors, Vec::<String>::new());
-    assert_eq!(hunked.errors, Vec::<String>::new());
+    assert_eq!(whole.failures, Vec::<Failure>::new());
+    assert_eq!(hunked.failures, Vec::<Failure>::new());
 
     let selected = written(names.iter().map(|name| tree.at(name)));
     assert_eq!(
