@@ -489,6 +489,21 @@ test("--fix keeps a leading byte order mark and first line columns ignore it", (
   const expected = run("--check", plain).stdout;
   expect(expected).toMatch(/plain\.ts:1:[2-9]/);
   expect(run("--check", file).stdout.replace("bom.ts", "plain.ts")).toBe(expected);
+
+  const unparsable = Buffer.from("let x = ;\n");
+  const marked = Buffer.concat([mark, unparsable]);
+  const fromStdin = (stdin: Buffer, ...flags: string[]) =>
+    run({ cwd: dir, stdin }, ...flags, "--stdin", "a.ts");
+
+  const piped = fromStdin(marked, "--fix");
+  expect([piped.stdout, piped.code]).toEqual(["\u{feff}let x = ;\n", 2]);
+  expect(piped.stderr).toStartWith("a.ts:1:9: parse: ");
+
+  expect(piped.stderr).toBe(fromStdin(unparsable, "--fix").stderr);
+
+  const checked = fromStdin(marked, "--check", "--no-braces");
+  expect(checked.stdout).toStartWith("a.ts:1:9: parse: ");
+  expect(checked).toEqual(fromStdin(unparsable, "--check", "--no-braces"));
 });
 
 test("exit codes: clean 0, findings 1, usage 2", () => {
@@ -500,6 +515,13 @@ test("exit codes: clean 0, findings 1, usage 2", () => {
   expect(run("--check", join(dir, "dirty.ts")).code).toBe(1);
   expect(run(join(dir, "dirty.ts")).code).toBe(2);
   expect(run("--fix", "--check", join(dir, "dirty.ts")).code).toBe(2);
+
+  expect(run("--check")).toEqual({
+    code: 2,
+    stderr:
+      "stanza: nothing to format: give paths, --changed, --staged or --stdin <path>\nrun `stanza --help` for usage\n",
+    stdout: "",
+  });
 });
 
 test("--no-braces keeps braces and still reports blank line rules", () => {
@@ -887,11 +909,28 @@ test("a deleted working directory fails only the inputs that resolve against it"
   expect(absolute.stderr).toBe("1 finding in 1 file, fixable with --fix\n");
   expect(absolute.code).toBe(1);
 
-  expect(fromDeleted("", "--check", "a.ts")).toEqual({
-    code: 2,
-    stderr: "stanza: cannot read the working directory: no such file or directory\n",
-    stdout: "",
+  expect(fromDeleted(readFileSync(file, "utf8"), "--fix", "--stdin", file)).toEqual({
+    code: 0,
+    stderr: "",
+    stdout: "if (ok) run();\nrun();\n",
   });
+
+  for (const args of [
+    ["--check", "a.ts"],
+    ["--check", file, "a.ts"],
+    ["--check", "--changed"],
+    ["--check", "--staged"],
+    ["--check", "--stdin", "a.ts"],
+    ["explain", "a.ts:1"],
+  ])
+    expect([args, fromDeleted("", ...args)]).toEqual([
+      args,
+      {
+        code: 2,
+        stderr: "stanza: cannot read the working directory: no such file or directory\n",
+        stdout: "",
+      },
+    ]);
 
   expect(fromDeleted(edit(directory), "hook")).toEqual({ code: 0, stderr: "", stdout: "" });
 

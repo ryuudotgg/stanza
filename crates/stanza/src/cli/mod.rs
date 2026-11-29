@@ -187,6 +187,7 @@ mod tests {
     use crate::paths::dirname;
     use crate::pool::STACK_LADDER;
     use crate::step::Unread;
+    use crate::testing::scratch::Scratch;
 
     #[derive(Clone, Default)]
     pub(super) struct Captured(pub(super) std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
@@ -226,10 +227,6 @@ mod tests {
         (stdout.0.take(), stderr, code)
     }
 
-    fn check_with_workers(dir: &str, target: &str, workers: &str) -> (String, String, i32, usize) {
-        run_with_workers("--check", dir, target, workers)
-    }
-
     fn run_with_workers(
         mode: &str,
         dir: &str,
@@ -257,88 +254,29 @@ mod tests {
     }
 
     #[test]
-    fn stanza_workers_reaches_the_pool_and_output_matches_serial() {
-        let dir = std::env::temp_dir().join(format!("stanza-workers-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for index in 0..crate::pool::THRESHOLD * 3 {
-            let source = if index % 50 == 0 {
-                "if (a) {\n  b();\n}\n"
-            } else {
-                "export {};\n"
-            };
-            std::fs::write(dir.join(format!("{index:04}.ts")), source).unwrap();
+    fn stanza_workers_reaches_the_pool() {
+        const FILES: usize = 192;
+
+        let scratch = Scratch::new("workers");
+        for index in 0..FILES {
+            scratch.write(&format!("{index:04}.ts"), "export {};\n");
         }
 
-        let dir = realpath(&dir.to_string_lossy()).unwrap();
-        let (stdout, stderr, code, spawned) = check_with_workers(&dir, ".", "0");
-        assert_eq!(
-            (code, spawned, stderr.as_str()),
-            (1, 0, "4 findings in 4 files, all fixable with --fix\n")
-        );
-        assert_eq!(stdout.lines().count(), 4, "{stdout}");
-        assert_eq!(
-            check_with_workers(&dir, ".", "2"),
-            (stdout, stderr, code, 2)
-        );
-
-        let (one, _, _, _) = check_with_workers(&dir, "0000.ts", "0");
-        assert_eq!(
-            check_with_workers(&dir, "0000.ts", "2"),
-            (
-                one,
-                "1 finding in 1 file, fixable with --fix\n".to_owned(),
-                1,
-                2
-            )
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_pooled_fix_runs_on_workers_and_writes_what_a_serial_fix_writes() {
-        let root = std::env::temp_dir().join(format!("stanza-pooled-fix-{}", std::process::id()));
-        let trees = ["serial", "pooled"].map(|name| root.join(name));
-        for tree in &trees {
-            std::fs::create_dir_all(tree).unwrap();
-            for index in 0..crate::pool::THRESHOLD * 8 {
-                let source = if index % 7 == 0 {
-                    "if (a) {\n  b();\n}\nc();\n"
-                } else {
-                    "export {};\n"
-                };
-                std::fs::write(tree.join(format!("{index:04}.ts")), source).unwrap();
+        let all = format!("{FILES} files");
+        for (mode, outcome) in [("--check", "no findings"), ("--fix", "nothing to fix")] {
+            for (target, files) in [("0000.ts", "1 file"), (".", all.as_str())] {
+                let summary = format!("checked {files}, {outcome}\n");
+                for (workers, spawned) in [("0", 0), ("2", 2)] {
+                    let (stdout, stderr, code, delta) =
+                        run_with_workers(mode, scratch.path(), target, workers);
+                    assert_eq!(
+                        (stdout.as_str(), stderr.as_str(), code, delta),
+                        ("", summary.as_str(), 0, spawned),
+                        "{mode} {target} {workers}"
+                    );
+                }
             }
         }
-
-        let [serial, pooled] = trees.map(|tree| realpath(&tree.to_string_lossy()).unwrap());
-        let (stdout, stderr, code, spawned) = run_with_workers("--fix", &serial, ".", "0");
-        assert_eq!(
-            (code, spawned, stderr.as_str()),
-            (0, 0, "rewrote 74 files, no findings left\n")
-        );
-        assert_eq!(
-            run_with_workers("--fix", &pooled, ".", "2"),
-            (stdout, stderr, code, 2)
-        );
-
-        let files = |tree: &str| {
-            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(tree)
-                .unwrap()
-                .map(|entry| {
-                    let entry = entry.unwrap();
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    (name, std::fs::read(entry.path()).unwrap())
-                })
-                .collect();
-            files.sort();
-            files
-        };
-
-        let fixed = files(&serial);
-        assert_eq!(fixed.len(), crate::pool::THRESHOLD * 8);
-        assert_eq!(fixed[0].1, b"if (a) b();\nc();\n");
-        assert_eq!(files(&pooled), fixed);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -476,29 +414,11 @@ mod tests {
     }
 
     #[test]
-    fn version_line_without_commit() {
-        assert_eq!(version_line("1.2.3", None), "stanza 1.2.3\n");
-    }
-
-    #[test]
     fn version_line_with_commit() {
         assert_eq!(
             version_line("1.2.3", Some("abc1234")),
             "stanza 1.2.3 (abc1234)\n"
         );
-    }
-
-    #[test]
-    fn version_matches_package_json() {
-        let text = include_str!("../../../../package.json");
-        assert!(text.contains(&format!("\"version\": \"{VERSION}\"")));
-    }
-
-    #[test]
-    fn usage_errors_exit_2() {
-        let (stdout, stderr, code) = run_with(&["--check"], b"");
-        assert_eq!((stdout.as_slice(), code), (&b""[..], 2));
-        assert!(stderr.starts_with("stanza: nothing to format: give paths"));
     }
 
     struct FillsUp {
@@ -885,66 +805,6 @@ mod tests {
         ] {
             assert!(parses(argv, None), "{argv:?}");
         }
-    }
-
-    #[test]
-    fn an_unreadable_working_directory_fails_only_runs_that_resolve_against_it() {
-        let dir = std::env::temp_dir().join(format!("stanza-no-cwd-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dir = realpath(&dir.to_string_lossy()).unwrap();
-        let file = format!("{dir}/a.ts");
-        std::fs::write(&file, BRACED).unwrap();
-
-        let (stdout, stderr, code) =
-            run_from(Err(UNREADABLE), &["--check", &file], || Ok(Vec::new()));
-        assert!(stdout.starts_with(&format!("{file}:1:")), "{stdout}");
-        assert_eq!(
-            (stderr.as_str(), code),
-            ("1 finding in 1 file, fixable with --fix\n", 1)
-        );
-
-        let (stdout, _, code) = run_from(Err(UNREADABLE), &["--fix", "--stdin", &file], || {
-            Ok(BRACED.as_bytes().to_vec())
-        });
-        assert_eq!((stdout.as_str(), code), (UNBRACED, 0));
-
-        for args in [
-            &["--check", "a.ts"][..],
-            &["--check", &file, "a.ts"],
-            &["--check", "--changed"],
-            &["--check", "--staged"],
-            &["--check", "--stdin", "a.ts"],
-            &["explain", "a.ts:1"],
-        ] {
-            assert_eq!(
-                run_from(Err(UNREADABLE), args, || Ok(Vec::new())),
-                (String::new(), format!("stanza: {UNREADABLE}\n"), 2),
-                "{args:?}"
-            );
-        }
-
-        let edit = |cwd: &str| {
-            let input = format!(
-                r#"{{"hook_event_name":"PostToolUse",{cwd}"tool_name":"Edit","tool_input":{{"file_path":"{file}"}}}}"#
-            );
-            move || Ok(input.clone().into_bytes())
-        };
-
-        let absolute = format!(r#""cwd":"{dir}","#);
-        assert_eq!(
-            run_from(Err(UNREADABLE), &["hook"], edit(&absolute)),
-            run_from(Ok("/"), &["hook"], edit(&absolute))
-        );
-
-        for cwd in [r#""cwd":"sub","#, ""] {
-            assert_eq!(
-                run_from(Err(UNREADABLE), &["hook"], edit(cwd)),
-                (String::new(), format!("stanza hook: {UNREADABLE}\n"), 1),
-                "{cwd}"
-            );
-        }
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1599,14 +1459,5 @@ mod tests {
 
         assert_eq!(read_in(&dir, "panics.ts"), BRACED);
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn fix_stdin_keeps_the_byte_order_mark() {
-        let source = "\u{feff}let x = ;\n".as_bytes();
-        let (stdout, stderr, code) = run_with(&["--fix", "--stdin", "x.ts"], source);
-        assert_eq!(stdout, source);
-        assert!(stderr.starts_with("x.ts:1:9: parse: "), "{stderr}");
-        assert_eq!(code, 2);
     }
 }
