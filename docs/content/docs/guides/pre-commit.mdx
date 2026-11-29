@@ -31,7 +31,13 @@ Each setup runs `stanza` from your PATH, so [install it](/getting-started#instal
   <Tab value="Husky">
     `husky init` adds a `prepare` script and writes a test command into `.husky/pre-commit`. The last line replaces that file with the Stanza check:
 
-    ```sh
+    ```sh tab="npm"
+    npm install --save-dev husky
+    npx husky init
+    echo "stanza --check --staged" > .husky/pre-commit
+    ```
+
+    ```sh tab="Bun"
     bun add -d husky
     bunx husky init
     echo "stanza --check --staged" > .husky/pre-commit
@@ -52,7 +58,12 @@ Each setup runs `stanza` from your PATH, so [install it](/getting-started#instal
 
     Then install the hook:
 
-    ```sh
+    ```sh tab="npm"
+    npm install --save-dev lefthook
+    npx lefthook install
+    ```
+
+    ```sh tab="Bun"
     bun add -d lefthook
     bunx lefthook install
     ```
