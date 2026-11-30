@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/@ryuugg/stanza"><img src="https://img.shields.io/npm/v/@ryuugg/stanza?style=for-the-badge&labelColor=000000&logo=npm" alt="npm version"></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/github/license/ryuudotgg/stanza?style=for-the-badge&labelColor=000000" alt="MIT License"></a>
   <a href="https://github.com/ryuudotgg/stanza/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ryuudotgg/stanza/ci.yml?branch=main&style=for-the-badge&labelColor=000000&label=CI" alt="CI"></a>
 </p>
