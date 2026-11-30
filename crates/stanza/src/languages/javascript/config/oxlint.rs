@@ -6,6 +6,7 @@ use super::family::{Decision, Family, decided, severity};
 use super::find::{Loader, resolve_module};
 use super::glob::Mode;
 use super::layers::{Config, Context, ScopeKeys, Walk, expanded};
+use crate::directories::Directories;
 
 pub const FILES: [&str; 4] = [
     ".oxlintrc.json",
@@ -174,8 +175,8 @@ fn phase_layers(value: &Value, context: &Context, phase: Phase) -> Layers {
     })
 }
 
-pub fn decide(config: &Config, target: &Target) -> Option<Decision> {
-    for files in config.config_directories(&target.dir, Family::Oxlint) {
+pub fn decide(config: &Config, target: &Target, directories: &Directories) -> Option<Decision> {
+    for files in config.config_directories(&target.dir, Family::Oxlint, directories) {
         if files.len() > 1 {
             return Some(Decision {
                 family: Family::Oxlint,

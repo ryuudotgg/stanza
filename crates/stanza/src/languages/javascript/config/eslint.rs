@@ -4,6 +4,7 @@ use super::family::{Decision, Family, decided, enforcing, severity};
 use super::find::{Loader, resolve_package};
 use super::glob::Mode;
 use super::layers::{Config, Context, ScopeKeys, resolved};
+use crate::directories::Directories;
 use crate::paths::{basename, dirname};
 
 pub const FLAT_FILES: [&str; 6] = [
@@ -132,14 +133,22 @@ pub fn legacy_candidate(config: &Config, file: &str) -> bool {
     basename(file) != "package.json" || !matches!(config.eslint_config(file), Value::Undefined)
 }
 
-pub fn flat_decide(config: &Config, target: &Target) -> Option<Decision> {
-    let found = config.every_config(target, Family::Flat);
+pub fn flat_decide(
+    config: &Config,
+    target: &Target,
+    directories: &Directories,
+) -> Option<Decision> {
+    let found = config.every_config(target, Family::Flat, directories);
     decided(Family::Flat, enforcing(&found))
 }
 
-pub fn legacy_decide(config: &Config, target: &Target) -> Option<Decision> {
+pub fn legacy_decide(
+    config: &Config,
+    target: &Target,
+    directories: &Directories,
+) -> Option<Decision> {
     let mut has_flat_config = None;
-    for files in config.config_directories(&target.dir, Family::Legacy) {
+    for files in config.config_directories(&target.dir, Family::Legacy, directories) {
         let Some(file) = files.first() else {
             continue;
         };
@@ -147,7 +156,7 @@ pub fn legacy_decide(config: &Config, target: &Target) -> Option<Decision> {
         if basename(file) == "package.json" {
             let flat = *has_flat_config.get_or_insert_with(|| {
                 config
-                    .config_directories(&target.dir, Family::Flat)
+                    .config_directories(&target.dir, Family::Flat, directories)
                     .any(|files| !files.is_empty())
             });
 

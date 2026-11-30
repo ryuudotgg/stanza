@@ -9,6 +9,7 @@ use super::family::{Decision, Family, decided, enforcing, severity};
 use super::find::Loader;
 use super::glob::Mode;
 use super::layers::{Config, Context, ScopeKeys, file_layers, json_value, resolved};
+use crate::directories::Directories;
 use crate::paths::{dirname, is_absolute, join, resolve};
 
 pub const FILES: [&str; 4] = ["biome.json", "biome.jsonc", ".biome.json", ".biome.jsonc"];
@@ -259,8 +260,8 @@ pub fn root_config(file: &str) -> Option<String> {
     None
 }
 
-pub fn decide(config: &Config, target: &Target) -> Option<Decision> {
-    let found = config.every_config(target, Family::Biome);
+pub fn decide(config: &Config, target: &Target, directories: &Directories) -> Option<Decision> {
+    let found = config.every_config(target, Family::Biome, directories);
     let nearest = found.iter().find(|item| item.setting.is_some());
     let chosen = match nearest {
         Some(nearest) if matches!(nearest.root, Value::Bool(false)) => Some(nearest),

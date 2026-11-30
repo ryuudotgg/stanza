@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::gitignore::{Rule, ignored_by_rules, parse_ignore};
-use super::{Location, Repositories, has_git, searchable};
+use super::{Location, Repositories, searchable};
 use crate::failure::{Cause, Failure};
 use crate::languages::{is_candidate, prunes};
 use crate::paths::{dirname, join, relative};
@@ -105,7 +105,7 @@ impl Walk<'_> {
     }
 
     fn handed_to_git(&mut self, dir: &str) -> bool {
-        if !has_git() || !Path::new(&join(dir, ".git")).exists() {
+        if !self.repositories.has_git() || !Path::new(&join(dir, ".git")).exists() {
             return false;
         }
 

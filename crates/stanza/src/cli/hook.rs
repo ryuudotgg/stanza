@@ -11,11 +11,12 @@ use super::{Io, Program};
 use crate::engine::types::Mode;
 use crate::failure::Failure;
 use crate::files::{
-    Caller, Changed, Location, Repositories, Targets, collect_changed, lands_within, locate_changed,
+    Caller, Changed, Location, Targets, collect_changed, lands_within, locate_changed,
 };
 use crate::format::{Formatted, Run};
 use crate::hook::{HookCall, block_reason, hook_call, hook_input, reread_line};
 use crate::os::{realpath, reason};
+use crate::session::RunSession;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HookExit {
@@ -62,11 +63,12 @@ fn fix_changed(
     written: Option<&IndexSet<String>>,
     flags: &HookFlags,
     io: &mut Io,
+    session: &RunSession,
 ) -> (Formatted, HookExit) {
     let cwd = realpath(cwd_input).ok();
     let cwd = cwd.as_deref();
 
-    let (files, changed_lines, failed) = select_changed(cwd, written, flags.hunks, io);
+    let (files, changed_lines, failed) = select_changed(cwd, written, flags.hunks, io, session);
     let printed = |path: &str| match cwd {
         Some(cwd) if lands_within(cwd, path) => printed_path(path, Some(cwd)),
         _ => path.to_owned(),
@@ -76,6 +78,7 @@ fn fix_changed(
         mode: Mode::Fix,
         braces: flags.braces,
         write: true,
+        directories: &session.directories,
     };
 
     let sources = Sources {
@@ -106,6 +109,7 @@ fn select_changed(
     written: Option<&IndexSet<String>>,
     hunks: bool,
     io: &mut Io,
+    session: &RunSession,
 ) -> (Vec<String>, HashMap<String, Changed>, bool) {
     let targets = match (written, cwd) {
         (Some(written), _) => Targets::Written(written),
@@ -114,7 +118,7 @@ fn select_changed(
     };
 
     let spelling = Spelling::new(None, cwd);
-    let mut repositories = Repositories::default();
+    let mut repositories = session.repositories();
     let mut files = Vec::new();
     let mut changed_lines = HashMap::new();
     let mut failed = false;
@@ -171,8 +175,9 @@ fn run_stop_hook(
     written: Option<&IndexSet<String>>,
     flags: &HookFlags,
     io: &mut Io,
+    session: &RunSession,
 ) -> HookExit {
-    let (formatted, exit) = fix_changed(cwd, written, flags, io);
+    let (formatted, exit) = fix_changed(cwd, written, flags, io, session);
     if let Some(reason) = block_reason(&formatted.findings, &formatted.rewritten) {
         let block = Block {
             decision: "block",
@@ -185,9 +190,15 @@ fn run_stop_hook(
     exit
 }
 
-fn run_edit_hook(cwd: &str, paths: &[String], flags: &HookFlags, io: &mut Io) -> HookExit {
+fn run_edit_hook(
+    cwd: &str,
+    paths: &[String],
+    flags: &HookFlags,
+    io: &mut Io,
+    session: &RunSession,
+) -> HookExit {
     let written: IndexSet<String> = paths.iter().cloned().collect();
-    let (formatted, exit) = fix_changed(cwd, Some(&written), flags, io);
+    let (formatted, exit) = fix_changed(cwd, Some(&written), flags, io, session);
     if !formatted.rewritten.is_empty() {
         let context = reread_line("formatted", &formatted.rewritten);
         let output = SpecificOutput {
@@ -225,9 +236,11 @@ pub(crate) fn run_hook(flags: &HookFlags, io: &mut Io) -> HookExit {
 
     match call {
         Ok(None) => HookExit::Done,
-        Ok(Some(HookCall::Edit { cwd, paths })) => run_edit_hook(&cwd, &paths, flags, io),
+        Ok(Some(HookCall::Edit { cwd, paths })) => {
+            run_edit_hook(&cwd, &paths, flags, io, &RunSession::start())
+        }
         Ok(Some(HookCall::Stop { cwd, written })) => {
-            run_stop_hook(&cwd, written.as_ref(), flags, io)
+            run_stop_hook(&cwd, written.as_ref(), flags, io, &RunSession::start())
         }
         Err(error) => {
             io.error(Program::Hook, error);
@@ -259,7 +272,7 @@ mod tests {
             Targets::Written(&written),
             Caller::Hook,
             false,
-            &mut Repositories::default(),
+            &mut RunSession::start().repositories(),
         );
         assert_eq!(groups.len(), 2, "{groups:?}");
         assert!(
@@ -269,7 +282,9 @@ mod tests {
         );
 
         let (mut io, _, stderr) = test_io();
-        let (files, _, failed) = select_changed(Some(&root), Some(&written), false, &mut io);
+        let session = RunSession::start();
+        let (files, _, failed) =
+            select_changed(Some(&root), Some(&written), false, &mut io, &session);
         let told = stderr.take_text();
 
         assert!(failed);

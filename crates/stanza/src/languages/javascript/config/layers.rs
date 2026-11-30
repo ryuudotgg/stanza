@@ -17,7 +17,7 @@ use super::glob::{Globs, Mode, glob_reach, pattern_list};
 use super::module::{Module, Session, data_file};
 use super::object::Object;
 use super::{biome, eslint, oxlint};
-use crate::directories::holds;
+use crate::directories::Directories;
 use crate::paths::{basename, dirname, join, relative};
 
 const EXPANSION_BUDGET: i64 = 100_000;
@@ -558,15 +558,21 @@ impl Config {
         &'a self,
         dir: &'a str,
         reader: Family,
+        directories: &'a Directories,
     ) -> impl Iterator<Item = Rc<Vec<String>>> + 'a {
         std::iter::successors(Some(dir), |&dir| {
             let parent = dirname(dir);
             (parent != dir).then_some(parent)
         })
-        .map(move |dir| self.directory_files(dir, reader))
+        .map(move |dir| self.directory_files(dir, reader, directories))
     }
 
-    fn directory_files(&self, dir: &str, reader: Family) -> Rc<Vec<String>> {
+    fn directory_files(
+        &self,
+        dir: &str,
+        reader: Family,
+        directories: &Directories,
+    ) -> Rc<Vec<String>> {
         let key = (reader, dir.to_owned());
         if let Some(cached) = self.directory_files.borrow().get(&key) {
             return cached.clone();
@@ -576,7 +582,7 @@ impl Config {
             reader
                 .files()
                 .iter()
-                .filter(|name| holds(dir, name))
+                .filter(|name| directories.holds(dir, name))
                 .map(|name| join(dir, name))
                 .filter(|file| reader.candidate(self, file))
                 .collect(),
@@ -629,8 +635,13 @@ impl Config {
         entered
     }
 
-    pub fn every_config(&self, target: &Target, reader: Family) -> Vec<Found> {
-        self.config_directories(&target.dir, reader)
+    pub fn every_config(
+        &self,
+        target: &Target,
+        reader: Family,
+        directories: &Directories,
+    ) -> Vec<Found> {
+        self.config_directories(&target.dir, reader, directories)
             .flat_map(|files| {
                 files
                     .iter()

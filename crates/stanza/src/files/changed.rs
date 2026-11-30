@@ -11,8 +11,8 @@ use super::attributes::{
 };
 use super::diff::{Changed, diff_changes, diff_sections};
 use super::git::{
-    GitCall, GitEnv, GitOutput, Location, Repositories, decoded, decoded_owned, git_succeeds,
-    has_git, nul_names, submodules_call,
+    GitCall, GitEnv, GitOutput, Location, Repositories, decoded, decoded_owned, nul_names,
+    submodules_call,
 };
 use super::{
     FolderLinks, PathSelection, Unresolved, file_realpath, missing, non_utf8_candidates,
@@ -412,7 +412,8 @@ fn list_names(
     let root = &listing.root;
     let fallback = |head: &[&str], env| listing_call(root, head, &listing.pathspecs, env);
     let mut changed = repositories.run(diff);
-    let born = changed.is_ok() || git_succeeds(root, &["rev-parse", "--verify", "-q", "HEAD"]);
+    let born = changed.is_ok()
+        || repositories.git_succeeds(root, &["rev-parse", "--verify", "-q", "HEAD"]);
     if !born {
         repositories
             .git(
@@ -467,7 +468,7 @@ fn collect_resolving(
     hunks: bool,
     real_file: impl Fn(&str) -> Result<String, Unresolved>,
 ) -> Result<PathSelection, Failure> {
-    if !has_git() {
+    if !repositories.has_git() {
         return Ok(git_errors(Cause::NoGit(Listing::Changed)));
     }
 
@@ -874,7 +875,7 @@ pub fn collect_staged(
     repositories: &mut Repositories,
     hunks: bool,
 ) -> Result<Staged, Failure> {
-    if !has_git() {
+    if !repositories.has_git() {
         return Err(Failure::bare(Cause::NoGit(Listing::Staged)));
     }
 

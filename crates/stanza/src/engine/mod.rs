@@ -442,6 +442,7 @@ fn file_result<L: Language>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::directories::Directories;
     use crate::engine::types::Braces;
     use crate::engine::wall_fixtures::{calls, guards, wall_body};
     use crate::format::{Unread, format_text};
@@ -463,6 +464,7 @@ mod tests {
             Some(Braces::Off),
             &mut Unread::default(),
             None,
+            &Directories::default(),
         );
 
         result.fixed.map(|fixed| {
@@ -715,6 +717,7 @@ mod tests {
             Some(Braces::On),
             &mut Unread::default(),
             None,
+            &Directories::default(),
         );
         assert!(!result.parse_error, "{path} parses");
         result.fixed.map_or_else(
@@ -790,6 +793,7 @@ mod tests {
             Some(Braces::Off),
             &mut Unread::default(),
             Some(changed),
+            &Directories::default(),
         );
 
         assert!(!result.parse_error);

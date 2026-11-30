@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 use coverage::{Setting, Target};
 use family::Decision;
 
-use crate::directories::real_directory;
+use crate::directories::Directories;
 use crate::languages::BracesSetting;
 use crate::languages::javascript::entry::ENTRY;
 use crate::memo::Memo;
@@ -46,11 +46,17 @@ const KEPT: BracesSetting = BracesSetting {
     unread: Vec::new(),
 };
 
-pub fn brace_decisions(target: &Target) -> std::io::Result<Vec<Decision>> {
-    read_decisions(target).map(|(decisions, _)| decisions)
+pub fn brace_decisions(
+    target: &Target,
+    directories: &Directories,
+) -> std::io::Result<Vec<Decision>> {
+    read_decisions(target, directories).map(|(decisions, _)| decisions)
 }
 
-fn read_decisions(target: &Target) -> std::io::Result<(Vec<Decision>, bool)> {
+fn read_decisions(
+    target: &Target,
+    directories: &Directories,
+) -> std::io::Result<(Vec<Decision>, bool)> {
     let absolute = if is_absolute(&target.dir) {
         resolve("/", &target.dir)
     } else {
@@ -58,27 +64,29 @@ fn read_decisions(target: &Target) -> std::io::Result<(Vec<Decision>, bool)> {
     };
 
     let resolved = Target {
-        dir: real_directory(&absolute)?,
+        dir: directories.real_directory(&absolute)?,
         name: target.name.clone(),
     };
 
-    Ok(evaluator::decisions(&resolved))
+    Ok(evaluator::decisions(&resolved, directories))
 }
 
-pub fn braces_setting(path: &str) -> BracesSetting {
+pub fn braces_setting(path: &str, directories: &Directories) -> BracesSetting {
     let extension = extname(path);
     if ENTRY.extensions.contains(&extension) {
         let folder = Target::files_in(dirname(path), Some(extension));
-        if let Folder::Settled(setting) = FOLDERS.get(&folder, || folder_setting(&folder)) {
+        if let Folder::Settled(setting) =
+            FOLDERS.get(&folder, || folder_setting(&folder, directories))
+        {
             return setting;
         }
     }
 
-    brace_decisions(&Target::file(path)).map_or(KEPT, |decisions| settled(&decisions))
+    brace_decisions(&Target::file(path), directories).map_or(KEPT, |decisions| settled(&decisions))
 }
 
-fn folder_setting(folder: &Target) -> Folder {
-    match read_decisions(folder) {
+fn folder_setting(folder: &Target, directories: &Directories) -> Folder {
+    match read_decisions(folder, directories) {
         Ok((_, true)) => Folder::PerFile,
         Ok((decisions, false)) => Folder::Settled(settled(&decisions)),
         Err(_) => Folder::Settled(KEPT),

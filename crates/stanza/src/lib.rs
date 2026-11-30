@@ -23,6 +23,7 @@ mod os;
 mod panic;
 mod paths;
 mod pool;
+mod session;
 mod signals;
 mod stack;
 #[cfg(test)]

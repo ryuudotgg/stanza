@@ -5,6 +5,7 @@ use super::evaluate::{CHAIN_CAP, Value, property};
 use super::layers::{Config, Found, Identity, identity};
 use super::module::Session;
 use super::{biome, eslint, oxlint};
+use crate::directories::Directories;
 
 pub(super) const READERS: [Family; 4] =
     [Family::Flat, Family::Legacy, Family::Biome, Family::Oxlint];
@@ -41,12 +42,17 @@ impl Family {
         }
     }
 
-    pub fn decide(self, config: &Config, target: &Target) -> Option<Decision> {
+    pub fn decide(
+        self,
+        config: &Config,
+        target: &Target,
+        directories: &Directories,
+    ) -> Option<Decision> {
         match self {
-            Self::Flat => eslint::flat_decide(config, target),
-            Self::Legacy => eslint::legacy_decide(config, target),
-            Self::Biome => biome::decide(config, target),
-            Self::Oxlint => oxlint::decide(config, target),
+            Self::Flat => eslint::flat_decide(config, target, directories),
+            Self::Legacy => eslint::legacy_decide(config, target, directories),
+            Self::Biome => biome::decide(config, target, directories),
+            Self::Oxlint => oxlint::decide(config, target, directories),
         }
     }
 }
