@@ -2,9 +2,9 @@ use std::io;
 
 use oxc_span::GetSpan;
 
-use crate::directories::Directories;
 use crate::engine::explain::{Opening, Verdict};
 use crate::engine::model::{BracePass, Doc, Rejection};
+use crate::languages::Memos;
 use crate::languages::{
     BracesSetting, ConfigHold, Entry, Examined, Language, Layout, NamePattern, WidthFrom,
     WidthSetting,
@@ -94,8 +94,8 @@ impl Language for JavaScript {
         verdict(doc, eligible, offset, at)
     }
 
-    fn width(path: &str, directories: &Directories) -> WidthSetting {
-        let width = formatter_width(path, directories);
+    fn width(path: &str, memos: &Memos) -> WidthSetting {
+        let width = formatter_width(path, memos);
         let layout = width.layout();
         let source = match width.source {
             WidthSource::Config(file) => WidthFrom::Config(file),
@@ -111,12 +111,12 @@ impl Language for JavaScript {
         }
     }
 
-    fn braces(path: &str, directories: &Directories) -> BracesSetting {
-        braces_setting(path, directories)
+    fn braces(path: &str, memos: &Memos) -> BracesSetting {
+        braces_setting(path, memos)
     }
 
-    fn brace_reasons(path: &str, directories: &Directories) -> io::Result<Vec<ConfigHold>> {
-        let decisions = brace_decisions(&Target::file(path), directories)?;
+    fn brace_reasons(path: &str, memos: &Memos) -> io::Result<Vec<ConfigHold>> {
+        let decisions = brace_decisions(&Target::file(path), memos)?;
         let holds = decisions
             .into_iter()
             .filter(|decision| decision.setting != Setting::Off)

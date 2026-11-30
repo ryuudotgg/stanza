@@ -3,13 +3,14 @@ pub mod javascript;
 use std::io;
 use std::num::NonZeroUsize;
 
-use crate::directories::Directories;
 use crate::engine::doc::Ruler;
 use crate::engine::explain::{Line, Opening, Request, Verdict};
 use crate::engine::model::{BracePass, Doc, Reads, Rejection, Scan};
 use crate::engine::types::{Braces, FileResult, Mode};
 use crate::files::Changed;
 use crate::paths::{basename, extname};
+
+pub use javascript::config::Memos;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
@@ -121,11 +122,11 @@ pub(crate) trait Language: Sized {
         at: &dyn Fn(usize) -> usize,
     ) -> Verdict;
 
-    fn width(path: &str, directories: &Directories) -> WidthSetting;
+    fn width(path: &str, memos: &Memos) -> WidthSetting;
 
-    fn braces(path: &str, directories: &Directories) -> BracesSetting;
+    fn braces(path: &str, memos: &Memos) -> BracesSetting;
 
-    fn brace_reasons(path: &str, directories: &Directories) -> io::Result<Vec<ConfigHold>>;
+    fn brace_reasons(path: &str, memos: &Memos) -> io::Result<Vec<ConfigHold>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,8 +207,8 @@ pub struct Entry {
     pub directories: &'static [&'static str],
     pub declarations: &'static [NamePattern],
     pub generated: &'static [NamePattern],
-    width: fn(&str, &Directories) -> WidthSetting,
-    braces: fn(&str, &Directories) -> BracesSetting,
+    width: fn(&str, &Memos) -> WidthSetting,
+    braces: fn(&str, &Memos) -> BracesSetting,
     format: fn(&str, &str, Mode, &Settings, Option<Changed>) -> FileResult,
     explain: fn(&Request, &Settings, &[NonZeroUsize]) -> Explanations,
 }
@@ -233,25 +234,20 @@ impl Entry {
         matched(self.declarations) || (!keep_generated && matched(self.generated))
     }
 
-    pub fn width(&self, path: &str, directories: &Directories) -> WidthSetting {
-        (self.width)(path, directories)
+    pub fn width(&self, path: &str, memos: &Memos) -> WidthSetting {
+        (self.width)(path, memos)
     }
 
-    pub fn braces(&self, path: &str, flag: Option<Braces>, directories: &Directories) -> BraceRule {
+    pub fn braces(&self, path: &str, flag: Option<Braces>, memos: &Memos) -> BraceRule {
         flag.map_or_else(
-            || BraceRule::Config((self.braces)(path, directories)),
+            || BraceRule::Config((self.braces)(path, memos)),
             BraceRule::Flag,
         )
     }
 
-    pub fn settings(
-        &self,
-        path: &str,
-        flag: Option<Braces>,
-        directories: &Directories,
-    ) -> Settings {
-        let width = self.width(path, directories);
-        let braces = self.braces(path, flag, directories);
+    pub fn settings(&self, path: &str, flag: Option<Braces>, memos: &Memos) -> Settings {
+        let width = self.width(path, memos);
+        let braces = self.braces(path, flag, memos);
         Settings { width, braces }
     }
 
@@ -326,6 +322,7 @@ mod tests {
     use crate::engine::attach::attach;
     use crate::engine::doc::document;
     use crate::engine::model::{Facts, Item, Kind, ListKind, StatementList};
+    use crate::testing::memos::memos;
 
     struct Toy;
 
@@ -453,7 +450,7 @@ mod tests {
             unreachable!("a toy block opens no braced body")
         }
 
-        fn width(_: &str, _: &Directories) -> WidthSetting {
+        fn width(_: &str, _: &Memos) -> WidthSetting {
             WidthSetting {
                 layout: FALLBACK_LAYOUT,
                 columns_text: FALLBACK_COLUMNS.to_string(),
@@ -462,14 +459,14 @@ mod tests {
             }
         }
 
-        fn braces(_: &str, _: &Directories) -> BracesSetting {
+        fn braces(_: &str, _: &Memos) -> BracesSetting {
             BracesSetting {
                 enforced: false,
                 unread: Vec::new(),
             }
         }
 
-        fn brace_reasons(_: &str, _: &Directories) -> io::Result<Vec<ConfigHold>> {
+        fn brace_reasons(_: &str, _: &Memos) -> io::Result<Vec<ConfigHold>> {
             Ok(Vec::new())
         }
     }
@@ -480,8 +477,8 @@ mod tests {
     fn language_entry_drives_format_and_explain() {
         let path = "block.toy";
         let text = "{\n  a();\n\n  b();\n}\n";
-        let directories = Directories::default();
-        let settings = TOY.settings(path, None, &directories);
+        let memos = memos();
+        let settings = TOY.settings(path, None, &memos);
         let layout = settings.layout();
         assert_eq!(
             (layout.limit, layout.tab),
@@ -517,7 +514,7 @@ mod tests {
             path,
             text,
             display: &display,
-            directories: &directories,
+            memos: &memos,
         };
 
         let line = NonZeroUsize::new(4).expect("line 4");

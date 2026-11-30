@@ -1,13 +1,13 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
-use crate::directories::Directories;
 use crate::engine::rules::Rule;
 use crate::engine::types::{
     Braces, FileFindings, FileResult, Finding, Fixed, Located, Mode, compare_in_file,
 };
 use crate::failure::{Cause, Failure};
 use crate::files::{Changed, is_generated_header};
+use crate::languages::Memos;
 use crate::languages::{BraceRule, Settings, source_entry};
 use crate::panic::catch_panic;
 use crate::write::write_fixed;
@@ -37,14 +37,14 @@ pub fn format_text(
     braces: Option<Braces>,
     unread: &mut Unread,
     lines: Option<Changed>,
-    directories: &Directories,
+    memos: &Memos,
 ) -> FileResult {
     let body = without_mark(text);
     let mark = &text[..text.len() - body.len()];
     let entry = source_entry(path);
-    let width = entry.width(path, directories);
+    let width = entry.width(path, memos);
     unread.width.extend(width.unread.iter().cloned());
-    let mut braces = entry.braces(path, braces, directories);
+    let mut braces = entry.braces(path, braces, memos);
     if let BraceRule::Config(setting) = &mut braces {
         unread.braces.append(&mut setting.unread);
     }
@@ -78,7 +78,7 @@ pub struct Run<'s> {
     pub mode: Mode,
     pub braces: Option<Braces>,
     pub write: bool,
-    pub directories: &'s Directories,
+    pub memos: &'s Memos,
 }
 
 #[derive(Default)]
@@ -206,7 +206,7 @@ pub fn format_file(input: Input, run: &Run) -> Outcome {
                     run.braces,
                     &mut unread,
                     lines,
-                    run.directories,
+                    run.memos,
                 )
             })
         })
@@ -278,6 +278,7 @@ mod tests {
     use crate::cli::failure::merge_outcomes;
     use crate::cli::printed;
     use crate::testing::docs::{PANIC, PATH, at_page_origin, before_summary, output_fence};
+    use crate::testing::memos::memos;
 
     #[test]
     fn a_path_outside_the_registry_formats_as_javascript() {
@@ -290,7 +291,7 @@ mod tests {
                 Some(Braces::Off),
                 &mut Unread::default(),
                 None,
-                &Directories::default(),
+                &memos(),
             )
             .fixed
             .map(|fixed| fixed.text)
@@ -438,7 +439,7 @@ mod tests {
             mode: Mode::Fix,
             braces: Some(Braces::Off),
             write: false,
-            directories: &Directories::default(),
+            memos: &memos(),
         };
 
         let outcome = format_file(input, &run);

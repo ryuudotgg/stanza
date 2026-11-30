@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use super::coverage::Target;
 use super::data::{Data, Mirror};
 use super::evaluate::Value;
 use super::family::{Decision, READERS};
+use super::find::Manifests;
 use super::layers::Config;
 use crate::directories::Directories;
 
@@ -13,15 +14,38 @@ use crate::directories::Directories;
 struct Evaluator {
     config: Config,
     mirrored: HashMap<usize, (Value, Data)>,
+    own: Weak<Mutex<Evaluator>>,
 }
 
-// SAFETY: reached only through EVALUATOR's lock, every operation returns owned copies, nothing in the Rc graph points at thread-local state, and the config ASTs it reaches sit in arenas that are never freed and that nothing allocates into or writes after parsing.
+// SAFETY: reached only through its lock or by the drop of its last handle, which is exclusive, every operation returns owned copies, nothing in the Rc graph points at thread-local state, and the config ASTs it reaches sit in arenas that are never freed and that nothing allocates into or writes after parsing.
 unsafe impl Send for Evaluator {}
 
-static EVALUATOR: LazyLock<Mutex<Evaluator>> = LazyLock::new(Mutex::default);
+pub struct Shared(Arc<Mutex<Evaluator>>);
 
-fn evaluated<R: Send>(work: impl FnOnce(&mut Evaluator) -> R + Send) -> R {
-    work(&mut EVALUATOR.lock().unwrap_or_else(PoisonError::into_inner))
+impl Shared {
+    pub fn new(manifests: Arc<Manifests>) -> Self {
+        Self(Arc::new_cyclic(|own| {
+            let mut evaluator = Evaluator {
+                own: own.clone(),
+                ..Evaluator::default()
+            };
+
+            evaluator.config.session.manifests = manifests;
+            Mutex::new(evaluator)
+        }))
+    }
+}
+
+pub struct Origin {
+    evaluator: Weak<Mutex<Evaluator>>,
+    address: usize,
+}
+
+fn evaluated<R: Send>(
+    evaluator: &Mutex<Evaluator>,
+    work: impl FnOnce(&mut Evaluator) -> R + Send,
+) -> R {
+    work(&mut evaluator.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 impl Evaluator {
@@ -46,7 +70,10 @@ impl Evaluator {
                 items.iter().map(|item| self.mirror(item)).collect(),
             )),
             Value::Object(object) => Data::Object(Arc::new(Mirror::lazy(
-                address,
+                Origin {
+                    evaluator: self.own.clone(),
+                    address,
+                },
                 object.answers_every_key(),
                 object.keys(),
             ))),
@@ -58,19 +85,30 @@ impl Evaluator {
     }
 }
 
-pub fn force(address: usize, key: &str) -> Data {
-    evaluated(|evaluator| {
-        let Some((Value::Object(object), _)) = evaluator.mirrored.get(&address) else {
-            unreachable!("a lazy mirror's address maps to its object")
-        };
+impl Origin {
+    pub fn force(&self, key: &str) -> Data {
+        let evaluator = self
+            .evaluator
+            .upgrade()
+            .expect("a lazy mirror is forced within its session");
 
-        let value = object.get(&evaluator.config.session, key);
-        evaluator.mirror(&value)
-    })
+        evaluated(&evaluator, |evaluator| {
+            let Some((Value::Object(object), _)) = evaluator.mirrored.get(&self.address) else {
+                unreachable!("a lazy mirror's address maps to its object")
+            };
+
+            let value = object.get(&evaluator.config.session, key);
+            evaluator.mirror(&value)
+        })
+    }
 }
 
-pub fn decisions(target: &Target, directories: &Directories) -> (Vec<Decision>, bool) {
-    evaluated(|evaluator| {
+pub fn decisions(
+    target: &Target,
+    directories: &Directories,
+    shared: &Shared,
+) -> (Vec<Decision>, bool) {
+    evaluated(&shared.0, |evaluator| {
         let config = &evaluator.config;
         config.varies.set(false);
         let decisions = READERS
@@ -82,8 +120,8 @@ pub fn decisions(target: &Target, directories: &Directories) -> (Vec<Decision>, 
     })
 }
 
-pub fn exported_default(file: &str) -> Data {
-    evaluated(|evaluator| {
+pub fn exported_default(file: &str, shared: &Shared) -> Data {
+    evaluated(&shared.0, |evaluator| {
         let session = &evaluator.config.session;
         session.depth.begin_root(file);
         let value = session.exported(file, "default", &Rc::default());
@@ -112,7 +150,8 @@ mod tests {
             ("many.mjs", &format!("export default [{objects}];\n")),
         ]);
 
-        let shared = || exported_default(&root.join("shared.mjs"));
+        let evaluator = Shared::new(Arc::default());
+        let shared = || exported_default(&root.join("shared.mjs"), &evaluator);
         let mirror = |key| match property(&shared(), key) {
             Data::Object(mirror) => mirror,
             other => panic!("{key} mirrors as {other:?}"),
@@ -127,7 +166,7 @@ mod tests {
         assert!(Arc::ptr_eq(&one, &mirror("two")));
         assert_eq!(number(&one, "printWidth"), 91.0);
 
-        let Data::Array(many) = exported_default(&root.join("many.mjs")) else {
+        let Data::Array(many) = exported_default(&root.join("many.mjs"), &evaluator) else {
             panic!("many.mjs mirrors as no array");
         };
 

@@ -6,6 +6,7 @@ use super::super::tests::dir_with;
 use super::*;
 use crate::engine::types::Mode;
 use crate::format::{Unread, format_text};
+use crate::testing::memos::memos;
 use crate::testing::scratch::Scratch;
 
 const PRETTIER: (&str, &str) = (
@@ -24,7 +25,7 @@ impl Width {
 }
 
 fn width_at(root: &Scratch, path: &str) -> Width {
-    formatter_width(&root.join(path), &Directories::default())
+    formatter_width(&root.join(path), &memos())
 }
 
 fn columns_at(root: &Scratch, path: &str) -> usize {
@@ -43,7 +44,7 @@ fn fixed(root: &Scratch, path: &str, text: &str) -> Option<String> {
         None,
         &mut Unread::default(),
         None,
-        &Directories::default(),
+        &memos(),
     );
 
     result.fixed.map(|fixed| {
@@ -617,7 +618,7 @@ fn unread_editorconfig_files_fall_back_without_a_finding() {
         None,
         &mut Unread::default(),
         None,
-        &Directories::default(),
+        &memos(),
     );
 
     assert!(
@@ -696,7 +697,7 @@ fn width_caches_the_resolved_real_path() {
     symlink(root.path(), &link).unwrap();
 
     let first = width_at(&root, "src/a.ts");
-    let linked = formatter_width(&format!("{link}/src/a.ts"), &Directories::default());
+    let linked = formatter_width(&format!("{link}/src/a.ts"), &memos());
     assert_eq!(first.columns(), 90);
     assert_eq!(linked, first);
 }
@@ -3084,6 +3085,7 @@ fn read_package(text: &str) -> String {
     spelled(&package_prettier(
         &root.join("package.json"),
         "package.json",
+        &memos(),
     ))
 }
 
@@ -3120,7 +3122,7 @@ fn manifest_prettier_reads_as_the_evaluator_does() {
     for text in &cases {
         let root = dir_with(&[("package.json", text)]);
         let file = root.join("package.json");
-        let evaluated = prettier_key(&evaluator::exported_default(&file));
+        let evaluated = prettier_key(&evaluator::exported_default(&file, &memos().evaluator));
         let evaluated = if falsy(&evaluated) {
             Data::Undefined
         } else {
@@ -3128,7 +3130,7 @@ fn manifest_prettier_reads_as_the_evaluator_does() {
         };
 
         assert_eq!(
-            spelled(&package_prettier(&file, "package.json")),
+            spelled(&package_prettier(&file, "package.json", &memos())),
             spelled(&evaluated),
             "{} in {}",
             text.chars().take(80).collect::<String>(),
@@ -3146,7 +3148,10 @@ fn manifest_prettier_reads_past_the_evaluator_limits() {
     let width = |text: &str| {
         let root = dir_with(&[("package.json", text)]);
         let file = root.join("package.json");
-        property(&package_prettier(&file, "package.json"), "printWidth")
+        property(
+            &package_prettier(&file, "package.json", &memos()),
+            "printWidth",
+        )
     };
 
     assert!(matches!(width(&plugins), Data::Number(94.0)));

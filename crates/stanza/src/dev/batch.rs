@@ -5,11 +5,11 @@ use std::num::NonZeroUsize;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value as Json;
 
-use crate::directories::Directories;
 use crate::engine::explain::Request as ExplainRequest;
 use crate::engine::types::{Braces, FileFindings, FileResult, Fixed, Mode};
 use crate::files::Changed;
 use crate::format::{Unread, format_text, without_mark};
+use crate::languages::Memos;
 use crate::languages::source_entry;
 use crate::panic::{catch_panic, silence_caught_panics};
 use crate::paths::{basename, dirname, relative, resolve};
@@ -80,9 +80,9 @@ impl Response {
 }
 
 type Step =
-    fn(&str, &str, Mode, Option<Braces>, &mut Unread, Option<Changed>, &Directories) -> FileResult;
+    fn(&str, &str, Mode, Option<Braces>, &mut Unread, Option<Changed>, &Memos) -> FileResult;
 
-fn answer(request: Request, cwd: &str, step: Step, directories: &Directories) -> Response {
+fn answer(request: Request, cwd: &str, step: Step, memos: &Memos) -> Response {
     let braces = request.braces.map(|braces| match braces {
         BracesName::On => Braces::On,
         BracesName::Off => Braces::Off,
@@ -106,7 +106,7 @@ fn answer(request: Request, cwd: &str, step: Step, directories: &Directories) ->
         braces,
         &mut Unread::default(),
         changed,
-        directories,
+        memos,
     );
     let text = match result.fixed {
         Some(Fixed {
@@ -145,9 +145,9 @@ fn answer(request: Request, cwd: &str, step: Step, directories: &Directories) ->
             path,
             text: without_mark(&request.text),
             display: &display,
-            directories,
+            memos,
         },
-        &entry.settings(path, braces, directories),
+        &entry.settings(path, braces, memos),
         &request.explain,
     );
 
@@ -168,7 +168,7 @@ fn answer(request: Request, cwd: &str, step: Step, directories: &Directories) ->
     response
 }
 
-fn respond(line: &str, cwd: &str, step: Step, directories: &Directories) -> Response {
+fn respond(line: &str, cwd: &str, step: Step, memos: &Memos) -> Response {
     let request: Request = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(error) => {
@@ -182,7 +182,7 @@ fn respond(line: &str, cwd: &str, step: Step, directories: &Directories) -> Resp
     };
 
     let id = request.id.clone();
-    catch_panic(|| answer(request, cwd, step, directories))
+    catch_panic(|| answer(request, cwd, step, memos))
         .unwrap_or_else(|panic| Response::failed(id, format!("internal error: {panic}")))
 }
 
@@ -193,7 +193,7 @@ pub fn batch(cwd: &str, session: &RunSession) -> Result<(), String> {
     let mut out = stdout.lock();
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|error| error.to_string())?;
-        let response = respond(&line, cwd, format_text, &session.directories);
+        let response = respond(&line, cwd, format_text, &session.memos);
         let printed = serde_json::to_string(&response).expect("responses serialize");
         writeln!(out, "{printed}")
             .and_then(|()| out.flush())
@@ -210,6 +210,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::testing::memos::memos;
 
     struct Scratch(PathBuf);
 
@@ -237,11 +238,11 @@ mod tests {
     }
 
     fn answers(scratch: &Scratch, requests: &[Value], step: Step) -> Vec<Value> {
-        let directories = Directories::default();
+        let memos = memos();
         requests
             .iter()
             .map(|request| {
-                let response = respond(&request.to_string(), scratch.cwd(), step, &directories);
+                let response = respond(&request.to_string(), scratch.cwd(), step, &memos);
                 serde_json::to_value(response).unwrap()
             })
             .collect()
@@ -425,9 +426,9 @@ mod tests {
                 request(1, &panics, TEXT, "fix", Value::Null, json!([])),
                 request(2, &path, TEXT, "fix", Value::Null, json!([])),
             ],
-            |path, text, mode, braces, unread, lines, directories| {
+            |path, text, mode, braces, unread, lines, memos| {
                 assert!(!path.ends_with("panics.ts"), "injected panic");
-                format_text(path, text, mode, braces, unread, lines, directories)
+                format_text(path, text, mode, braces, unread, lines, memos)
             },
         );
 

@@ -9,6 +9,7 @@ use super::tests::{decided, dir_with, shared_config};
 use super::yaml;
 use crate::directories::Directories;
 use crate::paths::dirname;
+use crate::testing::memos::memos;
 use crate::testing::scratch::Scratch;
 use crate::testing::timing::{LINEAR_GROWTH_CAP, assert_bounded, cpu_ms, on_deep_stack, ratio};
 
@@ -560,11 +561,7 @@ fn bounded_yaml_growth_malformed_flow_nesting_stays_linear() {
 }
 
 fn decide_all(file: &str) {
-    brace_decisions(
-        &Target::files_in(dirname(file), Some(".ts")),
-        &Directories::default(),
-    )
-    .unwrap();
+    brace_decisions(&Target::files_in(dirname(file), Some(".ts")), &memos()).unwrap();
 }
 
 fn assert_level_shape(name: &'static str, next: fn(&str) -> String, decision: (Family, Setting)) {

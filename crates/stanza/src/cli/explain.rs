@@ -116,10 +116,10 @@ pub(crate) fn run_explain(args: &ExplainArguments, io: &mut Io, session: &RunSes
         path: &path,
         text: body,
         display: &display,
-        directories: &session.directories,
+        memos: &session.memos,
     };
 
-    let settings = entry.settings(&path, args.braces, &session.directories);
+    let settings = entry.settings(&path, args.braces, &session.memos);
     let result = entry
         .explain(&request, &settings, &[args.line])
         .map(|lines| lines.into_iter().next().expect("one line was asked"));

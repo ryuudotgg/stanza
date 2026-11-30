@@ -2,6 +2,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use oxc_allocator::UnstableAddress;
@@ -16,7 +17,7 @@ use super::aliases::{self, Calls};
 use super::depth::{Answer, Depth};
 use super::effects::{self, Reach};
 use super::evaluate::{OnUnwind, Presets, Value};
-use super::find::Loader;
+use super::find::{Loader, Manifests};
 use super::object::Object;
 use super::references::References;
 use super::syntax::{
@@ -113,6 +114,7 @@ pub struct Session {
     modules: RefCell<HashMap<String, Option<Rc<Module>>>>,
     pub presets: Presets,
     pub depth: Depth,
+    pub manifests: Arc<Manifests>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

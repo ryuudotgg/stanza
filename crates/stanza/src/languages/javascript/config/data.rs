@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use indexmap::IndexMap;
 use serde_json::Value as Json;
 
-use super::evaluator;
+use super::evaluator::Origin;
 use super::object::ordered_keys;
 use super::yaml::Tree;
 use crate::memo::{Settled, replay, settled};
@@ -23,7 +23,7 @@ pub enum Data {
 }
 
 pub struct Mirror {
-    address: Option<usize>,
+    origin: Option<Origin>,
     every_key_empty_array: bool,
     slots: IndexMap<String, OnceLock<Settled<Data>>>,
 }
@@ -35,9 +35,9 @@ impl fmt::Debug for Mirror {
 }
 
 impl Mirror {
-    pub(super) fn lazy(address: usize, every_key_empty_array: bool, keys: Vec<String>) -> Self {
+    pub(super) fn lazy(origin: Origin, every_key_empty_array: bool, keys: Vec<String>) -> Self {
         Self {
-            address: Some(address),
+            origin: Some(origin),
             every_key_empty_array,
             slots: keys.into_iter().map(|key| (key, OnceLock::new())).collect(),
         }
@@ -57,7 +57,12 @@ impl Mirror {
         };
 
         let forced = slot.get_or_init(|| {
-            settled(|| evaluator::force(self.address.expect("plain slots start filled"), key))
+            settled(|| {
+                self.origin
+                    .as_ref()
+                    .expect("plain slots start filled")
+                    .force(key)
+            })
         });
 
         match forced {
@@ -70,7 +75,7 @@ impl Mirror {
 impl Data {
     pub fn plain(entries: IndexMap<String, Self>) -> Self {
         Self::Object(Arc::new(Mirror {
-            address: None,
+            origin: None,
             every_key_empty_array: false,
             slots: entries
                 .into_iter()

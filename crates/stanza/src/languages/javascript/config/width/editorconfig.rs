@@ -1,14 +1,12 @@
 use std::fs;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde_json::Value as Json;
 
 use super::super::editor_glob::{Rules, SectionGlob, SectionPath};
 use super::super::object::array_index;
-use super::{Columns, Formatter, Setting, UseTabs, candidate, read_text};
-use crate::directories::Directories;
-use crate::memo::Memo;
+use super::{Columns, Formatter, Memos, Setting, UseTabs, candidate, read_text};
 use crate::paths::{dirname, join, relative};
 use crate::text::js_trim;
 
@@ -89,7 +87,7 @@ impl Editor {
     }
 }
 
-struct EditorFile {
+pub(super) struct EditorFile {
     path: String,
     editor: Option<Editor>,
 }
@@ -183,10 +181,6 @@ pub(super) struct EditorValues {
 }
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-
-static EDITORS: LazyLock<Memo<String, Arc<EditorFile>>> = LazyLock::new(Memo::default);
-
-static PROJECT_ROOTS: LazyLock<Memo<String, bool>> = LazyLock::new(Memo::default);
 
 fn heading(line: &str) -> Option<Heading> {
     let name = line.strip_prefix('[')?.strip_suffix(']')?;
@@ -339,8 +333,8 @@ fn compiled_sections(headings: Vec<Heading>, reader: Reader) -> Vec<Section> {
         .collect()
 }
 
-fn parsed_editor(dir: &str) -> Arc<EditorFile> {
-    EDITORS.get(dir, || Arc::new(read_editor(dir)))
+fn parsed_editor(dir: &str, memos: &Memos) -> Arc<EditorFile> {
+    memos.width.editors.get(dir, || Arc::new(read_editor(dir)))
 }
 
 fn read_editor(dir: &str) -> EditorFile {
@@ -496,8 +490,8 @@ fn editor_layout(
 }
 
 // Prettier finds its markers with lstat: any `.git` entry counts, even a dangling link, but `.hg` only as a real directory.
-fn project_root(dir: &str) -> bool {
-    PROJECT_ROOTS.get(dir, || {
+fn project_root(dir: &str, memos: &Memos) -> bool {
+    memos.width.project_roots.get(dir, || {
         let marker = |name| fs::symlink_metadata(join(dir, name));
         marker(".git").is_ok() || marker(".hg").is_ok_and(|found| found.is_dir())
     })
@@ -509,7 +503,7 @@ pub(super) fn editorconfig(
     anchor: Option<&str>,
     formatter: Formatter,
     own: Option<&Setting>,
-    directories: &Directories,
+    memos: &Memos,
 ) -> EditorValues {
     let reader = Reader::of(formatter);
     let mut properties = Properties::default();
@@ -517,10 +511,10 @@ pub(super) fn editorconfig(
     let mut nearest = None;
     let mut dir = anchor.unwrap_or_else(|| dirname(path));
     loop {
-        let present = directories.holds(dir, ".editorconfig");
+        let present = memos.directories.holds(dir, ".editorconfig");
         let mut root = false;
         if present {
-            let found = parsed_editor(dir);
+            let found = parsed_editor(dir, memos);
             match &found.editor {
                 None => unread.push(found.path.clone()),
                 Some(editor) => {
@@ -567,7 +561,7 @@ pub(super) fn editorconfig(
             }
         }
 
-        if anchor.is_some() || root || project_root(dir) {
+        if anchor.is_some() || root || project_root(dir, memos) {
             break;
         }
 

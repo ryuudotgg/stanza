@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value as Json};
@@ -65,10 +65,10 @@ fn first_required(path: &str, suffixes: &[&str]) -> Option<Option<String>> {
     Some((!file.ends_with(".node")).then_some(file))
 }
 
-fn required_directory(dir: &str) -> Option<Option<String>> {
+fn required_directory(dir: &str, manifests: &Manifests) -> Option<Option<String>> {
     let path = join(dir, "package.json");
     if is_file(&path) {
-        let read = manifest(&path);
+        let read = manifest(&path, manifests);
         let Some(manifest) = read.json() else {
             return Some(None);
         };
@@ -87,8 +87,8 @@ fn required_directory(dir: &str) -> Option<Option<String>> {
     first_required(dir, &REQUIRED_INDEX)
 }
 
-fn required_search(path: &str) -> Option<Option<String>> {
-    first_required(path, &REQUIRED).or_else(|| required_directory(path))
+fn required_search(path: &str, manifests: &Manifests) -> Option<Option<String>> {
+    first_required(path, &REQUIRED).or_else(|| required_directory(path, manifests))
 }
 
 #[derive(Clone, Copy)]
@@ -110,9 +110,9 @@ impl Search {
         }
     }
 
-    fn file(self, path: &str) -> Option<String> {
+    fn file(self, path: &str, manifests: &Manifests) -> Option<String> {
         match self {
-            Self::CommonJs => required_search(path).flatten(),
+            Self::CommonJs => required_search(path, manifests).flatten(),
             Self::Loose => file_at(path),
         }
     }
@@ -235,11 +235,12 @@ fn strict_entry(
     exports: &Json,
     loader: Loader,
     search: Search,
+    manifests: &Manifests,
 ) -> Option<Option<String>> {
     let path = match (exports, search) {
         (Json::Null, Search::CommonJs) => return None,
         (Json::Null, Search::Loose) if subpath.is_empty() => {
-            return Some(required_directory(root).flatten());
+            return Some(required_directory(root, manifests).flatten());
         }
         (Json::Null, Search::Loose) => node_join(root, subpath),
         _ => match exported_entry(exports, subpath, loader) {
@@ -267,9 +268,11 @@ impl Manifest {
     }
 }
 
-static MANIFESTS: LazyLock<Memo<String, Arc<Manifest>>> = LazyLock::new(Memo::default);
-
-static REAL_MANIFESTS: LazyLock<Memo<PathBuf, Arc<Manifest>>> = LazyLock::new(Memo::default);
+#[derive(Default)]
+pub struct Manifests {
+    spelled: Memo<String, Arc<Manifest>>,
+    real: Memo<PathBuf, Arc<Manifest>>,
+}
 
 #[cfg(test)]
 static MANIFEST_READS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -284,19 +287,21 @@ pub fn manifest_reads(path: &str) -> usize {
         .count()
 }
 
-pub(super) fn manifest(path: &str) -> Arc<Manifest> {
-    MANIFESTS.get(path, || match fs::canonicalize(path) {
-        Ok(real) => REAL_MANIFESTS.get(real.as_path(), || {
-            #[cfg(test)]
-            MANIFEST_READS
-                .lock()
-                .unwrap()
-                .push(real.to_string_lossy().into_owned());
+pub(super) fn manifest(path: &str, manifests: &Manifests) -> Arc<Manifest> {
+    manifests
+        .spelled
+        .get(path, || match fs::canonicalize(path) {
+            Ok(real) => manifests.real.get(real.as_path(), || {
+                #[cfg(test)]
+                MANIFEST_READS
+                    .lock()
+                    .unwrap()
+                    .push(real.to_string_lossy().into_owned());
 
-            Arc::new(read_manifest(path))
-        }),
-        Err(_) => Arc::new(Manifest::Unread),
-    })
+                Arc::new(read_manifest(path))
+            }),
+            Err(_) => Arc::new(Manifest::Unread),
+        })
 }
 
 fn read_manifest(path: &str) -> Manifest {
@@ -336,16 +341,17 @@ fn package_entry(
     loader: Loader,
     search: Search,
     exported: Exports,
+    manifests: &Manifests,
 ) -> Option<Option<String>> {
     let path = join(root, "package.json");
-    let read = manifest(&path);
+    let read = manifest(&path, manifests);
     let Some(manifest) = read.json() else {
         if fs::metadata(&path).is_ok() {
             return Some(None);
         }
 
         return match search {
-            Search::CommonJs => required_search(&node_join(root, subpath)),
+            Search::CommonJs => required_search(&node_join(root, subpath), manifests),
             Search::Loose => None,
         };
     };
@@ -381,7 +387,7 @@ fn package_entry(
         });
 
     if exported == Exports::Strict
-        && let Some(found) = strict_entry(root, subpath, exports, loader, search)
+        && let Some(found) = strict_entry(root, subpath, exports, loader, search, manifests)
     {
         return Some(found);
     }
@@ -389,8 +395,8 @@ fn package_entry(
     if let Search::CommonJs = search {
         return match entry {
             Some(entry) => first_required(&node_join(root, &entry), &[""]).or(Some(None)),
-            None if exports.is_null() => required_search(&node_join(root, subpath)),
-            None => required_search(&node_join(root, subpath)).or(Some(None)),
+            None if exports.is_null() => required_search(&node_join(root, subpath), manifests),
+            None => required_search(&node_join(root, subpath), manifests).or(Some(None)),
         };
     }
 
@@ -423,30 +429,58 @@ pub fn is_local(specifier: &str) -> bool {
     specifier.starts_with('.') || is_absolute(specifier)
 }
 
-pub fn resolve_module(specifier: &str, from: &str, loader: Loader) -> Option<String> {
-    module_from(specifier, from, loader, Exports::Fallback)
+pub fn resolve_module(
+    specifier: &str,
+    from: &str,
+    loader: Loader,
+    manifests: &Manifests,
+) -> Option<String> {
+    module_from(specifier, from, loader, Exports::Fallback, manifests)
 }
 
-pub fn resolve_exported(specifier: &str, from: &str, loader: Loader) -> Option<String> {
-    module_from(specifier, from, loader, Exports::Strict)
+pub fn resolve_exported(
+    specifier: &str,
+    from: &str,
+    loader: Loader,
+    manifests: &Manifests,
+) -> Option<String> {
+    module_from(specifier, from, loader, Exports::Strict, manifests)
 }
 
-fn module_from(specifier: &str, from: &str, loader: Loader, exported: Exports) -> Option<String> {
+fn module_from(
+    specifier: &str,
+    from: &str,
+    loader: Loader,
+    exported: Exports,
+    manifests: &Manifests,
+) -> Option<String> {
     let real = fs::canonicalize(from).ok()?;
     let real = real.to_string_lossy();
     let dir = dirname(&real);
     let search = Search::of(loader, from);
 
     if is_local(specifier) {
-        return search.file(&resolve(dirname(from), specifier));
+        return search.file(&resolve(dirname(from), specifier), manifests);
     }
 
-    package_search(specifier, dir, loader, search, exported)
+    package_search(specifier, dir, loader, search, exported, manifests)
 }
 
-pub fn resolve_package(specifier: &str, from_dir: &str, loader: Loader) -> Option<String> {
+pub fn resolve_package(
+    specifier: &str,
+    from_dir: &str,
+    loader: Loader,
+    manifests: &Manifests,
+) -> Option<String> {
     let search = Search::of(loader, from_dir);
-    package_search(specifier, from_dir, loader, search, Exports::Fallback)
+    package_search(
+        specifier,
+        from_dir,
+        loader,
+        search,
+        Exports::Fallback,
+        manifests,
+    )
 }
 
 fn package_search(
@@ -455,6 +489,7 @@ fn package_search(
     loader: Loader,
     search: Search,
     exported: Exports,
+    manifests: &Manifests,
 ) -> Option<String> {
     let mut dir = from_dir;
     let parts: Vec<&str> = specifier.split('/').collect();
@@ -463,7 +498,7 @@ fn package_search(
     let subpath = parts[scoped.min(parts.len())..].join("/");
     loop {
         let root = join(&join(dir, "node_modules"), &name);
-        if let Some(found) = package_entry(&root, &subpath, loader, search, exported) {
+        if let Some(found) = package_entry(&root, &subpath, loader, search, exported, manifests) {
             return found;
         }
 

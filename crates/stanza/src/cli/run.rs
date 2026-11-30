@@ -57,7 +57,7 @@ pub(crate) fn run_stdin(input: &str, args: &Arguments, io: &mut Io, session: &Ru
         mode: args.mode,
         braces: args.braces,
         write: false,
-        directories: &session.directories,
+        memos: &session.memos,
     };
 
     let mut outcome = path.map(|path| {
@@ -294,7 +294,7 @@ fn format_selected(
         mode: args.mode,
         braces: args.braces,
         write: true,
-        directories: &session.directories,
+        memos: &session.memos,
     };
 
     let sources = Sources {
@@ -425,7 +425,7 @@ pub(crate) fn run_staged(hunks: bool, args: &Arguments, io: &mut Io, session: &R
         mode: args.mode,
         braces: args.braces,
         write: false,
-        directories: &session.directories,
+        memos: &session.memos,
     };
 
     let formatted = format_inputs(inputs, &run);

@@ -2,22 +2,23 @@ mod biome;
 mod editorconfig;
 mod flat;
 
+use std::collections::HashMap;
 use std::fs;
-use std::sync::{Arc, LazyLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use indexmap::IndexMap;
 use serde_json::Value as Json;
 
-use self::biome::{MERGED, merged_biome, under_biome};
-use self::editorconfig::{EditorValues, editorconfig};
+use self::biome::{Merged, merged_biome, under_biome};
+use self::editorconfig::{EditorFile, EditorValues, editorconfig};
 use self::flat::toml;
+use super::Memos;
 use super::data::{Data, property};
 use super::evaluator;
-use super::find::{Loader, Manifest, json_file, manifest, resolve_exported};
+use super::find::{Loader, Manifest, Manifests, json_file, manifest, resolve_exported};
 use super::module::script_name;
 use super::override_glob::{Anchor, OverrideGlob, Target};
 use super::yaml;
-use crate::directories::Directories;
 use crate::engine::doc::Ruler;
 use crate::languages::{FALLBACK_COLUMNS, FALLBACK_LAYOUT, Layout, Limit};
 use crate::memo::Memo;
@@ -210,12 +211,16 @@ struct Dependencies {
     formatters: Vec<Formatter>,
 }
 
-static PARSED: LazyLock<Memo<String, Read>> = LazyLock::new(Memo::default);
-
-static DIRECTORIES: LazyLock<Memo<String, Arc<Directory>>> = LazyLock::new(Memo::default);
-
-static DEPENDENCIES: LazyLock<Memo<String, Option<Arc<Dependencies>>>> =
-    LazyLock::new(Memo::default);
+#[derive(Default)]
+pub struct Cached {
+    parsed: Memo<String, Read>,
+    listings: Memo<String, Arc<Directory>>,
+    dependencies: Memo<String, Option<Arc<Dependencies>>>,
+    editors: Memo<String, Arc<EditorFile>>,
+    project_roots: Memo<String, bool>,
+    // Locked for a whole merge: a per-file Memo would deadlock two threads entering one extends cycle from opposite ends.
+    merged: Mutex<HashMap<String, Merged>>,
+}
 
 const fn is_object(value: &Data) -> bool {
     matches!(value, Data::Object(_))
@@ -372,12 +377,16 @@ fn bounded(value: Data, formatter: Formatter) -> Data {
 }
 
 // Prettier loads a string config with require, then imports a package require cannot resolve, and never follows a string that config exports.
-fn shared_prettier(file: &str, specifier: &str) -> Data {
+fn shared_prettier(file: &str, specifier: &str, memos: &Memos) -> Data {
     let package = !specifier.starts_with('.') && !is_absolute(specifier);
-    let imported = || package.then(|| resolve_exported(specifier, file, Loader::Import))?;
-    let value = match resolve_exported(specifier, file, Loader::Require) {
-        Some(shared) => loaded(&shared, Loader::Require),
-        None => imported().map_or(Data::Unknown, |shared| loaded(&shared, Loader::Import)),
+    let imported =
+        || package.then(|| resolve_exported(specifier, file, Loader::Import, &memos.manifests))?;
+
+    let value = match resolve_exported(specifier, file, Loader::Require, &memos.manifests) {
+        Some(shared) => loaded(&shared, Loader::Require, memos),
+        None => imported().map_or(Data::Unknown, |shared| {
+            loaded(&shared, Loader::Import, memos)
+        }),
     };
 
     if is_object(&value) {
@@ -388,9 +397,9 @@ fn shared_prettier(file: &str, specifier: &str) -> Data {
 }
 
 // Node's require parses `.json` strictly and its import refuses JSON without an attribute, which Prettier never passes.
-fn loaded(shared: &str, loader: Loader) -> Data {
+fn loaded(shared: &str, loader: Loader, memos: &Memos) -> Data {
     if script_name(shared) {
-        evaluator::exported_default(shared)
+        evaluator::exported_default(shared, &memos.evaluator)
     } else if loader == Loader::Require && shared.ends_with(".json") {
         json_file(shared).map_or(Data::Unknown, |json| Data::json(&json))
     } else {
@@ -422,7 +431,7 @@ fn prettier_key(manifest: &Data) -> Data {
 }
 
 // Prettier's search skips a manifest JSON.parse rejects, a leading byte order mark included. A manifest the tree cannot answer for, valid JSON serde_json cannot hold included, still reaches the evaluator.
-fn package_prettier(file: &str, name: &str) -> Data {
+fn package_prettier(file: &str, name: &str, memos: &Memos) -> Data {
     let value = if name == "package.yaml" {
         match yaml::read(file) {
             None => return Data::Unknown,
@@ -430,7 +439,7 @@ fn package_prettier(file: &str, name: &str) -> Data {
             Some(_) => prettier_key(&prettier_yaml(file, Spelling::Yaml)),
         }
     } else {
-        match &*manifest(file) {
+        match &*manifest(file, &memos.manifests) {
             Manifest::Tree {
                 json: Json::Object(fields),
                 bom: false,
@@ -438,7 +447,7 @@ fn package_prettier(file: &str, name: &str) -> Data {
             Manifest::Unholdable { bom: false }
                 if fs::read(file).is_ok_and(|bytes| mentions_prettier(&bytes)) =>
             {
-                prettier_key(&evaluator::exported_default(file))
+                prettier_key(&evaluator::exported_default(file, &memos.evaluator))
             }
             _ => Data::Undefined,
         }
@@ -451,18 +460,23 @@ fn package_prettier(file: &str, name: &str) -> Data {
     }
 }
 
-fn readable(file: &str) -> Read {
-    PARSED.get(file, || read_config(file))
+fn readable(file: &str, memos: &Memos) -> Read {
+    memos.width.parsed.get(file, || read_config(file, memos))
 }
 
-fn read_config(file: &str) -> Read {
+fn read_config(file: &str, memos: &Memos) -> Read {
     let name = basename(file);
     let formatter = Formatter::of(file);
     let value = if formatter == Formatter::Biome {
-        let mut done = MERGED.lock().unwrap_or_else(PoisonError::into_inner);
-        merged_biome(file, &mut Vec::new(), &mut done).map_or(Data::Unknown, |merged| merged.value)
+        let mut done = memos
+            .width
+            .merged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        merged_biome(file, &mut Vec::new(), &mut done, &memos.manifests)
+            .map_or(Data::Unknown, |merged| merged.value)
     } else if name == "package.json" || name == "package.yaml" {
-        package_prettier(file, name)
+        package_prettier(file, name, memos)
     } else if name == ".prettierrc.toml" {
         read_text(file).map_or(Data::Unknown, |text| toml(&text))
     } else if name.ends_with(".yaml") || name.ends_with(".yml") {
@@ -470,7 +484,10 @@ fn read_config(file: &str) -> Read {
     } else if name == ".prettierrc" {
         prettier_yaml(file, Spelling::JsonOrYaml)
     } else {
-        bounded(evaluator::exported_default(file), formatter)
+        bounded(
+            evaluator::exported_default(file, &memos.evaluator),
+            formatter,
+        )
     };
 
     // Prettier loads a falsy config as empty and stops its search there.
@@ -483,13 +500,13 @@ fn read_config(file: &str) -> Read {
 
     let value = match value {
         Data::String(specifier) if formatter == Formatter::Prettier => {
-            shared_prettier(file, &specifier)
+            shared_prettier(file, &specifier, memos)
         }
         value => value,
     };
 
     let is_biome = formatter == Formatter::Biome && is_object(&value);
-    let nested = is_biome && under_biome(file, &value);
+    let nested = is_biome && under_biome(file, &value, memos);
     if is_undefined(&value) || is_biome && !biome_active(&value, nested) {
         Read::Skip
     } else if is_object(&value) {
@@ -511,11 +528,14 @@ fn candidate(dir: &str, name: &str) -> String {
     join(dir, name)
 }
 
-fn directory(dir: &str, directories: &Directories) -> Arc<Directory> {
-    DIRECTORIES.get(dir, || Arc::new(listed_configs(dir, directories)))
+fn directory(dir: &str, memos: &Memos) -> Arc<Directory> {
+    memos
+        .width
+        .listings
+        .get(dir, || Arc::new(listed_configs(dir, memos)))
 }
 
-fn listed_configs(dir: &str, directories: &Directories) -> Directory {
+fn listed_configs(dir: &str, memos: &Memos) -> Directory {
     let mut found = Directory {
         configs: Vec::new(),
         unread: Vec::new(),
@@ -524,7 +544,7 @@ fn listed_configs(dir: &str, directories: &Directories) -> Directory {
     let mut prettier_found = false;
     for name in FILES
         .into_iter()
-        .filter(|name| directories.holds(dir, name))
+        .filter(|name| memos.directories.holds(dir, name))
     {
         let prettier = Formatter::of(name) == Formatter::Prettier;
         if prettier && prettier_found {
@@ -532,7 +552,7 @@ fn listed_configs(dir: &str, directories: &Directories) -> Directory {
         }
 
         let file = candidate(dir, name);
-        match readable(&file) {
+        match readable(&file, memos) {
             Read::Config(config) => found.configs.push(config),
             Read::Unread => found.unread.push(file),
             Read::Skip => continue,
@@ -544,8 +564,8 @@ fn listed_configs(dir: &str, directories: &Directories) -> Directory {
     found
 }
 
-pub(super) fn manifest_formatters(dir: &str) -> Vec<Formatter> {
-    let read = manifest(&join(dir, "package.json"));
+pub(super) fn manifest_formatters(dir: &str, manifests: &Manifests) -> Vec<Formatter> {
+    let read = manifest(&join(dir, "package.json"), manifests);
     let Some(manifest) = read.json() else {
         return Vec::new();
     };
@@ -570,10 +590,10 @@ pub(super) fn manifest_formatters(dir: &str) -> Vec<Formatter> {
     .collect()
 }
 
-fn dependent(dir: &str, directories: &Directories) -> Option<Arc<Dependencies>> {
-    DEPENDENCIES.get(dir, || {
-        if directories.holds(dir, "package.json") {
-            let formatters = manifest_formatters(dir);
+fn dependent(dir: &str, memos: &Memos) -> Option<Arc<Dependencies>> {
+    memos.width.dependencies.get(dir, || {
+        if memos.directories.holds(dir, "package.json") {
+            let formatters = manifest_formatters(dir, &memos.manifests);
             if !formatters.is_empty() {
                 return Some(Arc::new(Dependencies {
                     dir: dir.to_owned(),
@@ -586,7 +606,7 @@ fn dependent(dir: &str, directories: &Directories) -> Option<Arc<Dependencies>> 
         if parent == dir {
             None
         } else {
-            dependent(parent, directories)
+            dependent(parent, memos)
         }
     })
 }
@@ -891,12 +911,7 @@ fn anchor<'a>(
     }
 }
 
-fn resolved_width(
-    setting: &Setting,
-    config: &ConfigFile,
-    file: &str,
-    directories: &Directories,
-) -> Columns {
+fn resolved_width(setting: &Setting, config: &ConfigFile, file: &str, memos: &Memos) -> Columns {
     let formatter = config.formatter;
     setting
         .columns
@@ -909,7 +924,7 @@ fn resolved_width(
                     anchor,
                     formatter,
                     Some(setting),
-                    directories,
+                    memos,
                 )
                 .width
                 .map(|(columns, _)| columns)
@@ -928,24 +943,25 @@ fn absolute(path: &str) -> String {
     resolve(&cwd, path)
 }
 
-pub fn formatter_width(path: &str, directories: &Directories) -> Width {
+pub fn formatter_width(path: &str, memos: &Memos) -> Width {
     let resolved = absolute(path);
     let parent = dirname(&resolved);
-    let dir = directories
+    let dir = memos
+        .directories
         .real_directory(parent)
         .unwrap_or_else(|_| parent.to_owned());
     let file = join(&dir, basename(path));
-    measure(&dir, &file, directories)
+    measure(&dir, &file, memos)
 }
 
-fn measure(dir: &str, file: &str, directories: &Directories) -> Width {
+fn measure(dir: &str, file: &str, memos: &Memos) -> Width {
     let mut unread = Vec::new();
-    let dependency = dependent(dir, directories);
+    let dependency = dependent(dir, memos);
 
     let mut choices: Vec<(Arc<ConfigFile>, Setting)> = Vec::new();
     let mut current = dir;
     loop {
-        let found = directory(current, directories);
+        let found = directory(current, memos);
         unread.extend(found.unread.iter().cloned());
         let mut valid = Vec::new();
         for config in &found.configs {
@@ -986,7 +1002,7 @@ fn measure(dir: &str, file: &str, directories: &Directories) -> Width {
     if ranked.len() > 1 {
         let widths: Vec<Columns> = choices
             .iter()
-            .map(|(config, setting)| resolved_width(setting, config, file, directories))
+            .map(|(config, setting)| resolved_width(setting, config, file, memos))
             .collect();
 
         ranked.sort_by(|&left, &right| widths[left].rank().total_cmp(&widths[right].rank()));
@@ -1012,7 +1028,7 @@ fn measure(dir: &str, file: &str, directories: &Directories) -> Width {
             anchor(formatter, config, manifest),
             formatter,
             own,
-            directories,
+            memos,
         )
     });
 
