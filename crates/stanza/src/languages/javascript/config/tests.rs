@@ -10,6 +10,9 @@ use super::layers::Config;
 use super::module::{Session, parses};
 use super::{brace_decisions, braces_setting, settled};
 use crate::directories::Directories;
+use crate::languages::Limit;
+use crate::session::RunSession;
+use crate::testing::memos::memos;
 use crate::testing::scratch::Scratch;
 
 pub(super) fn dir_with(files: &[(&str, &str)]) -> Scratch {
@@ -22,23 +25,15 @@ pub(super) fn dir_with(files: &[(&str, &str)]) -> Scratch {
 }
 
 fn enforced(dir: &str) -> bool {
-    settled(&brace_decisions(&Target::files_in(dir, None), &Directories::default()).unwrap())
-        .enforced
+    settled(&brace_decisions(&Target::files_in(dir, None), &memos()).unwrap()).enforced
 }
 
 fn enforced_for(dir: &str, extension: &str) -> bool {
-    settled(
-        &brace_decisions(
-            &Target::files_in(dir, Some(extension)),
-            &Directories::default(),
-        )
-        .unwrap(),
-    )
-    .enforced
+    settled(&brace_decisions(&Target::files_in(dir, Some(extension)), &memos()).unwrap()).enforced
 }
 
 pub(super) fn decided(dir: &str, extension: Option<&str>) -> Vec<(Family, Setting, Vec<String>)> {
-    brace_decisions(&Target::files_in(dir, extension), &Directories::default())
+    brace_decisions(&Target::files_in(dir, extension), &memos())
         .unwrap()
         .into_iter()
         .map(|decision| (decision.family, decision.setting, decision.files))
@@ -97,7 +92,7 @@ fn distinct_flat_scopes_exhaust_the_expansion_budget() {
     );
 
     assert_eq!(
-        braces_setting(&dir.join("a.ts"), &Directories::default()).unread,
+        braces_setting(&dir.join("a.ts"), &memos()).unread,
         [dir.join("eslint.config.js")]
     );
 }
@@ -1697,7 +1692,7 @@ fn plugin_brace_presets() {
                 assert_eq!(settings(installed.path()), [expected], "{text}");
                 if expected == Setting::Unknown {
                     assert_eq!(
-                        braces_setting(&installed.join("a.ts"), &Directories::default()).unread,
+                        braces_setting(&installed.join("a.ts"), &memos()).unread,
                         [installed.join(name)]
                     );
                 }
@@ -1709,7 +1704,7 @@ fn plugin_brace_presets() {
                     "missing {text}"
                 );
                 assert_eq!(
-                    braces_setting(&missing.join("a.ts"), &Directories::default()).unread,
+                    braces_setting(&missing.join("a.ts"), &memos()).unread,
                     [missing.join(name)]
                 );
             }
@@ -2530,7 +2525,8 @@ fn manifest_unread(dir: &Scratch) -> bool {
 
 fn width_lists_prettier(manifest: &str) -> bool {
     let dir = dir_with(&[("package.json", manifest)]);
-    super::width::manifest_formatters(dir.path()) == [super::width::Formatter::Prettier]
+    super::width::manifest_formatters(dir.path(), &memos().manifests)
+        == [super::width::Formatter::Prettier]
 }
 
 fn dependency_reads_off(manifest: &str) -> bool {
@@ -4248,7 +4244,7 @@ fn biome_json_inheritance_leaves_a_cycle_unknown() {
 #[test]
 fn biome_json_walk_keeps_rule_precedence() {
     let at = |file: String| -> Vec<(Family, Setting, Vec<String>)> {
-        brace_decisions(&Target::file(&file), &Directories::default())
+        brace_decisions(&Target::file(&file), &memos())
             .unwrap()
             .into_iter()
             .map(|decision| (decision.family, decision.setting, decision.files))
@@ -4334,7 +4330,7 @@ fn biome_json_inheritance_lets_an_eslint_curly_hide_an_unread_base() {
     ]);
 
     assert_eq!(
-        braces_setting(&dir.join("a.js"), &Directories::default()),
+        braces_setting(&dir.join("a.js"), &memos()),
         super::BracesSetting {
             enforced: true,
             unread: Vec::new()
@@ -4531,11 +4527,8 @@ fn per_file_lint_braces() {
         for (name, text) in per_file_configs(root, scoped, files, excluded) {
             let dir = dir_with(&[(name, &text), ("src/.keep", "")]);
             let found = paths.map(|path| {
-                settled(
-                    &brace_decisions(&Target::file(&dir.join(path)), &Directories::default())
-                        .unwrap(),
-                )
-                .enforced
+                settled(&brace_decisions(&Target::file(&dir.join(path)), &memos()).unwrap())
+                    .enforced
             });
 
             assert_eq!(found, expected, "{name}: {text}");
@@ -4548,7 +4541,7 @@ fn per_file_lint_braces_reach_the_folder_memo() {
     for (name, text) in per_file_configs("off", "error", &["**/*.config.ts"], None) {
         let dir = dir_with(&[(name, &text), ("src/.keep", "")]);
         let found = ["src/a.ts", "src/vite.config.ts", "src/b.ts"]
-            .map(|path| braces_setting(&dir.join(path), &Directories::default()).enforced);
+            .map(|path| braces_setting(&dir.join(path), &memos()).enforced);
 
         assert_eq!(found, [false, true, false], "{name}: {text}");
     }
@@ -4558,8 +4551,8 @@ fn per_file_lint_braces_reach_the_folder_memo() {
         r#"export default [{rules:{curly:"off"}},{files:["src/**"],rules:{curly:"error"}}];"#,
     )]);
 
-    let found = ["src/a.ts", "lib/a.ts"]
-        .map(|path| braces_setting(&dir.join(path), &Directories::default()).enforced);
+    let found =
+        ["src/a.ts", "lib/a.ts"].map(|path| braces_setting(&dir.join(path), &memos()).enforced);
     assert_eq!(found, [true, false]);
 }
 
@@ -5446,8 +5439,7 @@ fn module_config_writes() {
 #[test]
 fn family_scope_keys_keep_their_modes() {
     let enforced_at = |dir: &Scratch, path: &str| {
-        settled(&brace_decisions(&Target::file(&dir.join(path)), &Directories::default()).unwrap())
-            .enforced
+        settled(&brace_decisions(&Target::file(&dir.join(path)), &memos()).unwrap()).enforced
     };
 
     let decisions = |name: &str, config: &str| {
@@ -5658,9 +5650,8 @@ fn manifest_consumers_share_one_parse() {
     const OFF: &str = r#"export default { rules: { curly: "off" } };"#;
     const IMPORT: &str = r#"import local from "local"; export default [local];"#;
 
-    let width = |root: &Scratch, path: &str| -> Width {
-        formatter_width(&root.join(path), &Directories::default())
-    };
+    let width =
+        |root: &Scratch, path: &str| -> Width { formatter_width(&root.join(path), &memos()) };
 
     for package_first in [true, false] {
         let root = dir_with(&[
@@ -5793,7 +5784,7 @@ fn an_unreadable_legacy_manifest_reads_unknown_and_unread() {
         [(Family::Legacy, Setting::Unknown, vec![manifest.clone()])]
     );
     assert_eq!(
-        braces_setting(&dir.join("a.ts"), &Directories::default()).unread,
+        braces_setting(&dir.join("a.ts"), &memos()).unread,
         [manifest]
     );
 }
@@ -5855,4 +5846,74 @@ fn flat_config_reads_negative_numbers_and_empty_keys() {
             vec![dir.join("eslint.config.js")]
         )]
     );
+}
+
+fn forced_number(mirror: &super::data::Data, key: &str) -> f64 {
+    match super::data::property(mirror, key) {
+        super::data::Data::Number(number) => number,
+        other => panic!("{key} mirrors as {other:?}"),
+    }
+}
+
+#[test]
+fn session_settings_isolation() {
+    let dir = dir_with(&[
+        ("a.ts", ""),
+        (".prettierrc.json", r#"{"printWidth":40}"#),
+        (".oxlintrc.json", r#"{"rules":{"curly":"error"}}"#),
+        ("lazy.mjs", "export default { value: 40 };"),
+        ("pkg/package.json", r#"{"prettier":{"printWidth":60}}"#),
+    ]);
+
+    let file = dir.join("a.ts");
+    let lazy = dir.join("lazy.mjs");
+    let packaged = |session: &RunSession| {
+        super::width::formatter_width(&dir.join("pkg/b.ts"), &session.memos).limit
+    };
+
+    let resolved = |session: &RunSession| {
+        (
+            super::width::formatter_width(&file, &session.memos).limit,
+            braces_setting(&file, &session.memos).enforced,
+        )
+    };
+
+    let mirrored =
+        |session: &RunSession| super::evaluator::exported_default(&lazy, &session.memos.evaluator);
+
+    let first = RunSession::at(dir.path(), &[]);
+    assert_eq!(resolved(&first), (Limit::Columns(40), true));
+    assert_eq!(packaged(&first), Limit::Columns(60));
+    let early = mirrored(&first);
+
+    dir.write(".prettierrc.json", r#"{"printWidth":100}"#);
+    dir.write(".oxlintrc.json", r#"{"rules":{"curly":"off"}}"#);
+    dir.write("lazy.mjs", "export default { value: 100 };");
+    dir.write("pkg/package.json", r#"{"prettier":{"printWidth":70}}"#);
+    assert_eq!(resolved(&first), (Limit::Columns(40), true));
+    assert_eq!(packaged(&first), Limit::Columns(60));
+
+    let second = RunSession::at(dir.path(), &[]);
+    assert_eq!(resolved(&second), (Limit::Columns(100), false));
+    assert_eq!(packaged(&second), Limit::Columns(70));
+    let late = mirrored(&second);
+
+    assert_eq!(forced_number(&early, "value"), 40.0);
+    assert_eq!(forced_number(&late, "value"), 100.0);
+}
+
+#[test]
+fn a_mirror_forced_after_its_session_replays_a_panic() {
+    let dir = dir_with(&[("lazy.mjs", "export default { value: 40 };")]);
+    let session = RunSession::at(dir.path(), &[]);
+    let mirror =
+        super::evaluator::exported_default(&dir.join("lazy.mjs"), &session.memos.evaluator);
+
+    drop(session);
+    let forced = || crate::memo::settled(|| forced_number(&mirror, "value"));
+    assert_eq!(
+        forced(),
+        Err("a lazy mirror is forced within its session".to_owned())
+    );
+    assert_eq!(forced(), forced());
 }

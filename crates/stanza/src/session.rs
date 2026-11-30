@@ -1,12 +1,11 @@
 use std::rc::Rc;
-use std::sync::Arc;
 
-use crate::directories::Directories;
 use crate::files::{Git, Repositories};
+use crate::languages::Memos;
 
 pub struct RunSession {
     pub git: Rc<Git>,
-    pub directories: Arc<Directories>,
+    pub memos: Memos,
 }
 
 impl RunSession {
@@ -17,12 +16,12 @@ impl RunSession {
     fn of(git: Git) -> Self {
         RunSession {
             git: Rc::new(git),
-            directories: Arc::default(),
+            memos: Memos::default(),
         }
     }
 
     pub fn repositories(&self) -> Repositories {
-        Repositories::new(self.git.clone(), self.directories.clone())
+        Repositories::new(self.git.clone(), self.memos.directories().clone())
     }
 
     #[cfg(test)]
@@ -45,13 +44,14 @@ mod tests {
         let scratch = Scratch::new("session-directories");
         let dir = scratch.path();
         let first = RunSession::at(dir, &[]);
-        assert!(!first.directories.holds(dir, ".prettierrc.json"));
+        assert!(!first.memos.directories().holds(dir, ".prettierrc.json"));
 
         scratch.write(".prettierrc.json", "{}");
-        assert!(!first.directories.holds(dir, ".prettierrc.json"));
+        assert!(!first.memos.directories().holds(dir, ".prettierrc.json"));
         assert!(
             RunSession::at(dir, &[])
-                .directories
+                .memos
+                .directories()
                 .holds(dir, ".prettierrc.json")
         );
     }

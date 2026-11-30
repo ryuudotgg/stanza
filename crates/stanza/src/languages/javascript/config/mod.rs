@@ -22,10 +22,11 @@ mod token_glob;
 pub mod width;
 pub mod yaml;
 
-use std::sync::LazyLock;
+use std::sync::Arc;
 
 use coverage::{Setting, Target};
 use family::Decision;
+use find::Manifests;
 
 use crate::directories::Directories;
 use crate::languages::BracesSetting;
@@ -39,24 +40,43 @@ enum Folder {
     PerFile,
 }
 
-static FOLDERS: LazyLock<Memo<Target, Folder>> = LazyLock::new(Memo::default);
+pub struct Memos {
+    directories: Arc<Directories>,
+    folders: Memo<Target, Folder>,
+    evaluator: evaluator::Shared,
+    manifests: Arc<Manifests>,
+    width: width::Cached,
+}
+
+impl Memos {
+    pub fn directories(&self) -> &Arc<Directories> {
+        &self.directories
+    }
+}
+
+impl Default for Memos {
+    fn default() -> Self {
+        let manifests: Arc<Manifests> = Arc::default();
+        Self {
+            directories: Arc::default(),
+            folders: Memo::default(),
+            evaluator: evaluator::Shared::new(manifests.clone()),
+            manifests,
+            width: width::Cached::default(),
+        }
+    }
+}
 
 const KEPT: BracesSetting = BracesSetting {
     enforced: true,
     unread: Vec::new(),
 };
 
-pub fn brace_decisions(
-    target: &Target,
-    directories: &Directories,
-) -> std::io::Result<Vec<Decision>> {
-    read_decisions(target, directories).map(|(decisions, _)| decisions)
+pub fn brace_decisions(target: &Target, memos: &Memos) -> std::io::Result<Vec<Decision>> {
+    read_decisions(target, memos).map(|(decisions, _)| decisions)
 }
 
-fn read_decisions(
-    target: &Target,
-    directories: &Directories,
-) -> std::io::Result<(Vec<Decision>, bool)> {
+fn read_decisions(target: &Target, memos: &Memos) -> std::io::Result<(Vec<Decision>, bool)> {
     let absolute = if is_absolute(&target.dir) {
         resolve("/", &target.dir)
     } else {
@@ -64,29 +84,34 @@ fn read_decisions(
     };
 
     let resolved = Target {
-        dir: directories.real_directory(&absolute)?,
+        dir: memos.directories.real_directory(&absolute)?,
         name: target.name.clone(),
     };
 
-    Ok(evaluator::decisions(&resolved, directories))
+    Ok(evaluator::decisions(
+        &resolved,
+        &memos.directories,
+        &memos.evaluator,
+    ))
 }
 
-pub fn braces_setting(path: &str, directories: &Directories) -> BracesSetting {
+pub fn braces_setting(path: &str, memos: &Memos) -> BracesSetting {
     let extension = extname(path);
     if ENTRY.extensions.contains(&extension) {
         let folder = Target::files_in(dirname(path), Some(extension));
-        if let Folder::Settled(setting) =
-            FOLDERS.get(&folder, || folder_setting(&folder, directories))
+        if let Folder::Settled(setting) = memos
+            .folders
+            .get(&folder, || folder_setting(&folder, memos))
         {
             return setting;
         }
     }
 
-    brace_decisions(&Target::file(path), directories).map_or(KEPT, |decisions| settled(&decisions))
+    brace_decisions(&Target::file(path), memos).map_or(KEPT, |decisions| settled(&decisions))
 }
 
-fn folder_setting(folder: &Target, directories: &Directories) -> Folder {
-    match read_decisions(folder, directories) {
+fn folder_setting(folder: &Target, memos: &Memos) -> Folder {
+    match read_decisions(folder, memos) {
         Ok((_, true)) => Folder::PerFile,
         Ok((decisions, false)) => Folder::Settled(settled(&decisions)),
         Err(_) => Folder::Settled(KEPT),

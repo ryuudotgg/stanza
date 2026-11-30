@@ -283,7 +283,7 @@ pub fn write_fixed(path: &str, text: &str, read: &str) -> Option<Cause> {
 
 #[cfg(test)]
 mod tests {
-    use crate::directories::Directories;
+    use crate::testing::memos::memos;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -318,7 +318,7 @@ mod tests {
             mode: Mode::Fix,
             braces: Some(Braces::Off),
             write: true,
-            directories: &Directories::default(),
+            memos: &memos(),
         };
 
         format_file(input, &run)

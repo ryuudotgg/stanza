@@ -441,7 +441,12 @@ fn inherit(family: Tree, entry: &Value, parent: &Value, context: &Context) -> La
 }
 
 pub fn resolved(specifier: &str, context: &Context, loader: Loader) -> Layers {
-    match resolve_module(specifier, &context.file, loader) {
+    match resolve_module(
+        specifier,
+        &context.file,
+        loader,
+        &context.session().manifests,
+    ) {
         Some(file) => file_layers(&file, &context.shared()).0,
         None => vec![context.unread()],
     }
@@ -540,7 +545,7 @@ impl Config {
             return cached.clone();
         }
 
-        let config = match manifest(path).json() {
+        let config = match manifest(path, &self.session.manifests).json() {
             Some(Json::Object(fields)) => fields
                 .get("eslintConfig")
                 .map_or(Value::Undefined, json_value),
@@ -673,7 +678,10 @@ impl Source {
             });
         };
 
-        if matches!(*manifest(file), Manifest::Unread) {
+        if matches!(
+            *manifest(file, &context.session().manifests),
+            Manifest::Unread
+        ) {
             return None;
         }
 

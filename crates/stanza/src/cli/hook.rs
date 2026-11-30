@@ -78,7 +78,7 @@ fn fix_changed(
         mode: Mode::Fix,
         braces: flags.braces,
         write: true,
-        directories: &session.directories,
+        memos: &session.memos,
     };
 
     let sources = Sources {

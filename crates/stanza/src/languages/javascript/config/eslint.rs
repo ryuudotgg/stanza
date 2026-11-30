@@ -114,7 +114,12 @@ fn plugin_preset(preset: &str, context: &Context) -> Layers {
 
     let found = preset.rsplit_once('/').and_then(|(plugin, name)| {
         let specifier = package_name(plugin, "eslint-plugin");
-        let file = resolve_package(&specifier, dirname(&context.entry), Loader::Require)?;
+        let file = resolve_package(
+            &specifier,
+            dirname(&context.entry),
+            Loader::Require,
+            &session.manifests,
+        )?;
         let module = session.module_at(&file)?;
         let plugin = session.exported(&module.file, "default", &context.chain);
         let configs = property(session, &plugin, "configs");

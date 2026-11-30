@@ -823,7 +823,7 @@ impl Session {
         let mut children = Vec::new();
         let mut seen = HashSet::new();
         for &(source, loader) in module.runs.borrow().iter() {
-            let Some(file) = resolve_module(source, &module.file, loader) else {
+            let Some(file) = resolve_module(source, &module.file, loader, &self.manifests) else {
                 let path = resolve(dirname(&module.file), source);
                 if Path::new(&path).exists() || Path::new(&format!("{path}.node")).exists() {
                     return None;

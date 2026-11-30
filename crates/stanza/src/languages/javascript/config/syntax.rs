@@ -25,7 +25,7 @@ pub fn parse(path: &str, text: &str) -> Option<&'static Program<'static>> {
         return None;
     }
 
-    // A config module lives for the whole process, so its arena is leaked and its nodes are 'static; nodes are compared by address.
+    // A config module's nodes are 'static and compared by address, so its arena is leaked, once for every session that parses it.
     let allocator: &'static Allocator = Box::leak(Box::default());
     let source = allocator.alloc_str(text);
     let parsed = parse_program(allocator, path, source);

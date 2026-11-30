@@ -187,10 +187,15 @@ impl Session {
                 match self.presets.known(&imported.source) {
                     Some(preset) if imported.name == "default" || imported.name == "*" => preset,
                     Some(preset) => property(self, &preset, &imported.name),
-                    None => resolve_module(&imported.source, &module.file, imported.loader)
-                        .map_or(Value::Unknown, |file| {
-                            self.exported(&file, &imported.name, chain)
-                        }),
+                    None => resolve_module(
+                        &imported.source,
+                        &module.file,
+                        imported.loader,
+                        &self.manifests,
+                    )
+                    .map_or(Value::Unknown, |file| {
+                        self.exported(&file, &imported.name, chain)
+                    }),
                 }
             } else if let Some(local) = &binding.local {
                 let target = module.bindings.borrow().get(local).cloned();
@@ -374,7 +379,7 @@ impl Session {
                 return preset;
             }
 
-            return resolve_module(name, &module.file, Loader::Require)
+            return resolve_module(name, &module.file, Loader::Require, &self.manifests)
                 .map_or(Value::Unknown, |file| {
                     self.exported(&file, "default", chain)
                 });

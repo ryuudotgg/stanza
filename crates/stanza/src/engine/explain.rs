@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
-use crate::directories::Directories;
+use crate::languages::Memos;
 use crate::languages::{BraceRule, Language, Limit, Settings, WidthFrom, WidthSetting};
 use crate::os::reason;
 use crate::text::js_trim;
@@ -24,7 +24,7 @@ pub struct Request<'r> {
     pub path: &'r str,
     pub text: &'r str,
     pub display: &'r dyn Fn(&str) -> String,
-    pub directories: &'r Directories,
+    pub memos: &'r Memos,
 }
 
 pub struct Opening {
@@ -430,7 +430,7 @@ fn config_holds<L: Language>(request: &Request, braces: &BraceRule) -> Vec<Strin
         BraceRule::Config(_) => {}
     }
 
-    match L::brace_reasons(request.path, request.directories) {
+    match L::brace_reasons(request.path, request.memos) {
         Ok(holds) => holds
             .into_iter()
             .map(|hold| {
@@ -763,7 +763,7 @@ pub(crate) fn explain<L: Language>(
 
 #[cfg(test)]
 mod tests {
-    use crate::directories::Directories;
+    use crate::testing::memos::memos;
     use std::num::NonZeroUsize;
 
     use super::super::tests::compact_nesting;
@@ -786,13 +786,13 @@ mod tests {
 
     fn explain(request: &Request, lines: &[NonZeroUsize]) -> Result<Vec<Line>, String> {
         let entry = source_entry(request.path);
-        let directories = Directories::default();
-        let settings = entry.settings(request.path, request.braces, &directories);
+        let memos = memos();
+        let settings = entry.settings(request.path, request.braces, &memos);
         let request = super::Request {
             path: request.path,
             text: request.text,
             display: request.display,
-            directories: &directories,
+            memos: &memos,
         };
 
         entry.explain(&request, &settings, lines)

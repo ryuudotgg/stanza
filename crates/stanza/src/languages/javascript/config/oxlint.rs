@@ -116,7 +116,7 @@ fn extends<'a>(value: &Value, context: &Context<'a>) -> Option<Vec<Extended<'a>>
             return None;
         }
 
-        let file = resolve_module(name, &context.file, Loader::Import)?;
+        let file = resolve_module(name, &context.file, Loader::Import, &session.manifests)?;
         let module = session.module_at(&file)?;
         if context.chain.iter().any(|seen| **seen == *module.file) {
             return None;

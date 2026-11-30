@@ -1,28 +1,24 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::{LazyLock, Mutex};
 
 use indexmap::IndexMap;
 
 use super::super::biome;
 use super::super::data::{Data, property};
-use super::super::find::{Loader, resolve_exported};
+use super::super::find::{Loader, Manifests, resolve_exported};
 #[cfg(test)]
 use super::tests;
 use super::{
-    Formatter, Read, bounded, is_object, is_undefined, merged, object_of, read_text, readable,
-    spread_all,
+    Formatter, Memos, Read, bounded, is_object, is_undefined, merged, object_of, read_text,
+    readable, spread_all,
 };
 use crate::paths::{dirname, is_absolute, resolve};
 
-// Locked for a whole merge: a per-file Memo would deadlock two threads entering one extends cycle from opposite ends.
-pub(super) static MERGED: LazyLock<Mutex<HashMap<String, Merged>>> = LazyLock::new(Mutex::default);
-
-pub(super) fn under_biome(file: &str, value: &Data) -> bool {
+pub(super) fn under_biome(file: &str, value: &Data, memos: &Memos) -> bool {
     matches!(property(value, "root"), Data::Bool(false))
         && biome::root_config(file).is_some_and(|parent| {
             Formatter::of(&parent) == Formatter::Biome
-                && matches!(readable(&parent), Read::Config(_))
+                && matches!(readable(&parent, memos), Read::Config(_))
         })
 }
 
@@ -30,7 +26,7 @@ fn is_jsonc_name(name: &str) -> bool {
     name.ends_with(".json") || name.ends_with(".jsonc")
 }
 
-fn biome_target(file: &str, entry: &str) -> Option<String> {
+fn biome_target(file: &str, entry: &str, manifests: &Manifests) -> Option<String> {
     #[cfg(test)]
     tests::BIOME_TARGETS.with(|targets| targets.set(targets.get() + 1));
 
@@ -46,7 +42,7 @@ fn biome_target(file: &str, entry: &str) -> Option<String> {
         return Some(local);
     }
 
-    resolve_exported(entry, file, Loader::Import)
+    resolve_exported(entry, file, Loader::Import, manifests)
 }
 
 fn biome_value(file: &str) -> Data {
@@ -79,6 +75,7 @@ pub(super) fn merged_biome(
     file: &str,
     seen: &mut Vec<String>,
     done: &mut HashMap<String, Merged>,
+    manifests: &Manifests,
 ) -> Result<Merged, TooDeep> {
     if seen.iter().any(|item| item == file) {
         return Ok(Merged::UNKNOWN);
@@ -93,7 +90,7 @@ pub(super) fn merged_biome(
         return Ok(known.clone());
     }
 
-    let merged = merged_extends(file, biome_value(file), seen, done)?;
+    let merged = merged_extends(file, biome_value(file), seen, done, manifests)?;
     done.insert(file.to_owned(), merged.clone());
     Ok(merged)
 }
@@ -103,6 +100,7 @@ fn merged_extends(
     value: Data,
     seen: &mut Vec<String>,
     done: &mut HashMap<String, Merged>,
+    manifests: &Manifests,
 ) -> Result<Merged, TooDeep> {
     if !is_object(&value) {
         return Ok(Merged::UNKNOWN);
@@ -138,11 +136,11 @@ fn merged_extends(
             return Err(TooDeep);
         }
 
-        let Some(target) = biome_target(file, &entry) else {
+        let Some(target) = biome_target(file, &entry, manifests) else {
             return Ok(Merged::UNKNOWN);
         };
 
-        let parent = merged_biome(&target, seen, done)?;
+        let parent = merged_biome(&target, seen, done, manifests)?;
         if !is_object(&parent.value) {
             return Ok(Merged::UNKNOWN);
         }
