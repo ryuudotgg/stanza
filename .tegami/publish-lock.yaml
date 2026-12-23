@@ -1,19 +1,19 @@
 core:changelogs:
-  - content: "---\npackages:\n  \"@ryuugg/stanza\":\n    type: patch\n---\n\n### 🐛 Negative numbers and empty keys no longer hide a config\n\nA negative number such as `-1`, or a property named `\"\"`, no longer stops Stanza from reading a Prettier config in `package.json`, `.prettierrc.json`, `.prettierrc.json5` or a JavaScript file, so `--check`, `--fix` and `explain` use a valid line width it sets instead of printing \"cannot read the line width\" and falling back. ESLint and Oxlint configs with either now decide whether braces are enforced, where Stanza used to keep the braces because it could not tell.\n"
-    filename: 2026-11-25-negative-numbers-empty-keys.md
+  - content: "---\npackages:\n  \"@ryuugg/stanza\":\n    type: patch\n---\n\n### 🎨 Stanza reads complex EditorConfig patterns faster\n\nStanza spends less time loading `.editorconfig` files when several brace groups in one section repeat a long file name across many patterns.\n"
+    filename: 2026-12-23-editorconfig-globs.md
     v: 0.0.0
 core:packages:
   - changelogIds:
-      - 2026-11-25-negative-numbers-empty-keys.md
+      - 2026-12-23-editorconfig-globs.md
     id: npm:@ryuugg/stanza
     updated: true
   - id: npm:@ryuugg/stanza-linux-arm64
     updated: true
-  - id: npm:@ryuugg/stanza-linux-x64
-    updated: true
   - id: npm:@ryuugg/stanza-linux-arm64-musl
     updated: true
   - id: npm:@ryuugg/stanza-darwin-arm64
+    updated: true
+  - id: npm:@ryuugg/stanza-linux-x64
     updated: true
   - id: npm:@ryuugg/stanza-linux-x64-musl
     updated: true
@@ -22,8 +22,8 @@ core:packages:
 npm:packages:
   - id: npm:@ryuugg/stanza
   - id: npm:@ryuugg/stanza-linux-arm64
-  - id: npm:@ryuugg/stanza-linux-x64
   - id: npm:@ryuugg/stanza-linux-arm64-musl
   - id: npm:@ryuugg/stanza-darwin-arm64
+  - id: npm:@ryuugg/stanza-linux-x64
   - id: npm:@ryuugg/stanza-linux-x64-musl
   - id: npm:@ryuugg/stanza-darwin-x64
