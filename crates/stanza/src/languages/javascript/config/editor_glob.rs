@@ -551,14 +551,22 @@ fn flat(alternatives: &[Vec<Token>]) -> Option<Vec<Vec<Atom>>> {
 }
 
 fn atoms(tokens: &[Token], units: Units) -> Option<Vec<Atom>> {
-    let mut atoms = Vec::new();
+    let mut atoms = Vec::with_capacity(tokens.len());
     for token in tokens {
         match token {
-            Token::Char(char) | Token::Escaped(char) => atoms.extend(
-                encode(char.encode_utf8(&mut [0; 4]), units)
-                    .into_iter()
-                    .map(Atom::Unit),
-            ),
+            Token::Char(char) | Token::Escaped(char) => match units {
+                Units::Utf16 => atoms.extend(
+                    char.encode_utf16(&mut [0; 2])
+                        .iter()
+                        .copied()
+                        .map(Atom::Unit),
+                ),
+                Units::Bytes => atoms.extend(
+                    char.encode_utf8(&mut [0; 4])
+                        .bytes()
+                        .map(|byte| Atom::Unit(u16::from(byte))),
+                ),
+            },
             Token::Slash => atoms.push(Atom::Unit(u16::from(b'/'))),
             Token::Star | Token::Globstar => atoms.push(Atom::Star),
             Token::One => atoms.push(Atom::One),

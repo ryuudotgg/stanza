@@ -160,6 +160,11 @@ fn oxfmt_reads_a_section_only_where_both_answers_agree() {
             ("*.TS", "a.ts", Some(false)),
             ("Makefile", "src/a.ts", Some(false)),
             ("a.ts", "a.ts", Some(true)),
+            (
+                "src/\\\u{e9}\u{1f600}.ts",
+                "src/\u{e9}\u{1f600}.ts",
+                Some(true),
+            ),
             ("a.ts", "src/a.ts", None),
             ("a*.ts", "src/a.ts", None),
             ("{a,b}.ts", "src/a.ts", None),
@@ -212,6 +217,24 @@ fn stars_with_no_match_stay_linear() {
             })
         },
     );
+}
+
+#[test]
+fn expanded_sections_avoid_an_allocation_per_literal_character() {
+    let prefix = "{a,b}/".repeat(7);
+    for rules in [Rules::EditorConfig, Rules::Oxfmt] {
+        let [short, long] = [8, 160].map(|length| {
+            let pattern = format!("**/{prefix}{}.ts", "x".repeat(length));
+            let before = crate::allocations::count();
+            assert_eq!(decided(&pattern, "", rules), Some(false));
+            crate::allocations::count() - before
+        });
+
+        assert!(
+            long < 2 * short,
+            "{rules:?} grew from {short} to {long} allocations"
+        );
+    }
 }
 
 #[test]
