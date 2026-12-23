@@ -1,3 +1,12 @@
+## 0.5.3
+
+_December 23, 2026_
+
+### 🎨 Improved
+
+- **Stanza reads complex EditorConfig patterns faster** ([#604](https://github.com/ryuudotgg/stanza/pull/604))\
+  Stanza spends less time loading `.editorconfig` files when several brace groups in one section repeat a long file name across many patterns.
+
 ## 0.5.2
 
 _November 30, 2026_
